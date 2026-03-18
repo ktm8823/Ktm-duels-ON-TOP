@@ -1,0 +1,3101 @@
+--[[
+    ╔══════════════════════════════╗
+    ║  ⚔️  KTM Duels               ║
+    ╚══════════════════════════════╝
+--]]
+
+repeat task.wait() until game:IsLoaded()
+pcall(function() setfpscap(999) end)
+
+-- ─────────────────────────────────────────────
+--  SERVICES
+-- ─────────────────────────────────────────────
+
+local Players          = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local RunService       = game:GetService("RunService")
+local TweenService     = game:GetService("TweenService")
+local CoreGui          = game:GetService("CoreGui")
+local Lighting         = game:GetService("Lighting")
+local HttpService      = game:GetService("HttpService")
+
+local player = Players.LocalPlayer
+
+-- ─────────────────────────────────────────────
+--  SAVE / LOAD CONFIG  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+local CONFIG_FILE = "KTMDuelsConfig.json"
+local DEFAULT_CFG = {
+    NormalSpeed    = 60,
+    CarrySpeed     = 30,
+    AntiRagdoll    = false,
+    BatAimbot      = false,
+    BatRadius      = 20,
+    SpamBat        = false,
+    SpinBot        = false,
+    SpinSpeed      = 20,
+    Float          = false,
+    FloatHeight    = 8,
+    Dodge          = false,
+    DodgeHeight    = 7,
+    LowGravity     = false,
+    GravityPercent = 70,
+    AutoPlayLeft   = false,
+    AutoPlayRight  = false,
+    AutoPlayFSPD   = 59,
+    AutoPlayRSPD   = 30,
+    AutoGrab       = false,
+    AutoSteal      = false,
+    StealRadius    = 30,
+    AutoTpLeft     = false,
+    AutoTpRight    = false,
+    OptimizerXRay  = false,
+    Unwalk         = false,
+    DarkSky        = false,
+    HardHit        = false,
+    HardHitRadius  = 10,
+    InfiniteJump   = false,
+    JumpBoost      = false,
+    JumpPower      = 50,
+    ESP            = false,
+    StealSpeed     = false,
+    StealSpeedVal  = 29,
+    AntiFling      = false,
+    GUISize        = 100,
+}
+
+local cfg = {}
+for k, v in pairs(DEFAULT_CFG) do cfg[k] = v end
+
+local function saveConfig()
+    pcall(function()
+        if writefile then writefile(CONFIG_FILE, HttpService:JSONEncode(cfg)) end
+    end)
+end
+local function loadConfig()
+    pcall(function()
+        if readfile and isfile and isfile(CONFIG_FILE) then
+            local d = HttpService:JSONDecode(readfile(CONFIG_FILE))
+            if type(d) == "table" then
+                for k, v in pairs(d) do if DEFAULT_CFG[k] ~= nil then cfg[k] = v end end
+            end
+        end
+    end)
+end
+loadConfig()
+task.spawn(function() while task.wait(10) do saveConfig() end end)
+
+-- ─────────────────────────────────────────────
+--  CHARACTER HELPERS  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+local vHum, vRoot
+local function bindChar(char)
+    vHum  = char:WaitForChild("Humanoid")
+    vRoot = char:WaitForChild("HumanoidRootPart")
+end
+if player.Character then bindChar(player.Character) end
+player.CharacterAdded:Connect(bindChar)
+
+local function getHRP()
+    local c = player.Character; if not c then return nil end
+    return c:FindFirstChild("HumanoidRootPart")
+end
+local function getHum()
+    local c = player.Character; if not c then return nil end
+    return c:FindFirstChildOfClass("Humanoid")
+end
+
+-- isStealing: debounce flag for the auto-steal loop only
+local isStealing = false
+local isCarrying = false  -- toggled manually by user OR by keybind
+
+-- Ragdoll detection: stops Auto Play Left/Right
+local ragdollConn
+local function setupRagdollDetection(char)
+    if ragdollConn then ragdollConn:Disconnect(); ragdollConn = nil end
+    local hum = char:FindFirstChildOfClass("Humanoid")
+    if not hum then return end
+    ragdollConn = hum.StateChanged:Connect(function(_, new)
+        if new == Enum.HumanoidStateType.Physics or
+           new == Enum.HumanoidStateType.Ragdoll or
+           new == Enum.HumanoidStateType.FallingDown then
+            -- Only stop if currently running — don't touch cfg so it stays saved
+            if aplOn then aplOn = false; stopAutoPlayLeft() end
+            if aprOn then aprOn = false; stopAutoPlayRight() end
+        end
+    end)
+end
+
+if player.Character then setupRagdollDetection(player.Character) end
+player.CharacterAdded:Connect(function(char)
+    isCarrying = false
+    task.wait(0.5)
+    setupRagdollDetection(char)
+end)
+
+-- ─────────────────────────────────────────────
+--  AUTO SPEED  — carry speed when holding a brainrot, normal speed otherwise
+-- ─────────────────────────────────────────────
+
+RunService.RenderStepped:Connect(function()
+    if not (vHum and vRoot) then return end
+    local md  = vHum.MoveDirection
+    -- Use carry speed only while actually holding a brainrot animal
+    local spd = isCarrying and (tonumber(cfg.CarrySpeed) or 30) or (tonumber(cfg.NormalSpeed) or 60)
+    if md.Magnitude > 0 then
+        vRoot.Velocity = Vector3.new(md.X * spd, vRoot.Velocity.Y, md.Z * spd)
+    end
+end)
+
+-- ─────────────────────────────────────────────
+--  44S ANTI RAGDOLL  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+local AntiRagdollActive      = false
+local AntiRagdollConnections = {}
+local CachedCharData         = {}
+local OriginalTransparencies = {}
+
+local function CacheCharacterData()
+    local char = player.Character; if not char then return false end
+    local hum  = char:FindFirstChildOfClass("Humanoid")
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not hum or not root then return false end
+    CachedCharData = { character = char, humanoid = hum, root = root }
+    OriginalTransparencies = {}
+    for _, part in ipairs(char:GetDescendants()) do
+        if part:IsA("BasePart") then OriginalTransparencies[part] = part.Transparency end
+    end
+    return true
+end
+
+local function DisconnectAllRagdoll()
+    for _, conn in ipairs(AntiRagdollConnections) do
+        if typeof(conn) == "RBXScriptConnection" then pcall(function() conn:Disconnect() end) end
+    end
+    AntiRagdollConnections = {}; OriginalTransparencies = {}
+end
+
+local function IsRagdolled()
+    if not CachedCharData.humanoid then return false end
+    local state = CachedCharData.humanoid:GetState()
+    if state == Enum.HumanoidStateType.Physics
+    or state == Enum.HumanoidStateType.Ragdoll
+    or state == Enum.HumanoidStateType.FallingDown then return true end
+    local endTime = player:GetAttribute("RagdollEndTime")
+    if endTime then
+        local now = workspace:GetServerTimeNow()
+        if (endTime - now) > 0 then return true end
+    end
+    return false
+end
+
+local function RemoveRagdollConstraints()
+    if not CachedCharData.character then return end
+    for _, d in ipairs(CachedCharData.character:GetDescendants()) do
+        if d:IsA("BallSocketConstraint")
+        or (d:IsA("Attachment") and d.Name:find("RagdollAttachment")) then
+            pcall(function() d:Destroy() end)
+        end
+    end
+end
+
+local function RestoreVisibility()
+    if not CachedCharData.character then return end
+    for _, part in ipairs(CachedCharData.character:GetDescendants()) do
+        if part:IsA("BasePart") then
+            pcall(function()
+                if OriginalTransparencies[part] ~= nil then
+                    part.Transparency = OriginalTransparencies[part]
+                end
+                part.LocalTransparencyModifier = 0
+            end)
+        end
+    end
+end
+
+local function ForceExitRagdoll()
+    if not CachedCharData.humanoid or not CachedCharData.root then return end
+    local hum  = CachedCharData.humanoid
+    local root = CachedCharData.root
+    pcall(function()
+        player:SetAttribute("RagdollEndTime", workspace:GetServerTimeNow())
+    end)
+    if hum.Health > 0 then hum:ChangeState(Enum.HumanoidStateType.Running) end
+    root.Anchored = false
+    root.AssemblyLinearVelocity  = Vector3.zero
+    root.AssemblyAngularVelocity = Vector3.zero
+end
+
+local function AntiRagdollHeartbeat()
+    while AntiRagdollActive and CachedCharData.humanoid do
+        task.wait()
+        if IsRagdolled() then RemoveRagdollConstraints(); ForceExitRagdoll() end
+        RestoreVisibility()
+    end
+end
+
+local function SetupCameraFix()
+    if not CachedCharData.humanoid then return end
+    local conn = RunService.RenderStepped:Connect(function()
+        if not AntiRagdollActive then return end
+        local cam = workspace.CurrentCamera
+        if cam and CachedCharData.humanoid then
+            if cam.CameraSubject ~= CachedCharData.humanoid then
+                cam.CameraSubject = CachedCharData.humanoid
+            end
+        end
+    end)
+    table.insert(AntiRagdollConnections, conn)
+end
+
+local function EnableAntiRagdoll()
+    if AntiRagdollActive then return end
+    if not CacheCharacterData() then return end
+    AntiRagdollActive = true
+    local charConn = player.CharacterAdded:Connect(function(char)
+        task.wait(0.5)
+        if not AntiRagdollActive then return end
+        if CacheCharacterData() then SetupCameraFix(); task.spawn(AntiRagdollHeartbeat) end
+    end)
+    table.insert(AntiRagdollConnections, charConn)
+    SetupCameraFix(); task.spawn(AntiRagdollHeartbeat)
+end
+
+local function DisableAntiRagdoll()
+    AntiRagdollActive = false
+    DisconnectAllRagdoll()
+    CachedCharData = {}
+end
+
+-- ─────────────────────────────────────────────
+--  ESP  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+local ESPEnabled = false
+
+local function CreateAutoESP(p)
+    if p == player then return end
+    local function UpdateESP()
+        if not p.Character then return end
+        local oldH = p.Character:FindFirstChild("ESPHighlight")
+        if oldH then oldH:Destroy() end
+        local hl = Instance.new("Highlight")
+        hl.Name="ESPHighlight"; hl.Adornee=p.Character
+        hl.FillColor=Color3.fromRGB(170,100,255); hl.OutlineColor=Color3.fromRGB(220,180,255)
+        hl.FillTransparency=0.2; hl.OutlineTransparency=0
+        hl.DepthMode=Enum.HighlightDepthMode.AlwaysOnTop; hl.Parent=p.Character
+
+        local head = p.Character:FindFirstChild("Head")
+        if head then
+            local oldBB = head:FindFirstChild("ESPNameTag"); if oldBB then oldBB:Destroy() end
+            local bb = Instance.new("BillboardGui")
+            bb.Name="ESPNameTag"; bb.Adornee=head
+            bb.Size=UDim2.new(0,200,0,50); bb.StudsOffset=Vector3.new(0,2,0)
+            bb.AlwaysOnTop=true; bb.Parent=head
+
+            local nl = Instance.new("TextLabel"); nl.Size=UDim2.new(1,0,1,0)
+            nl.BackgroundTransparency=1; nl.Text=p.Name
+            nl.TextColor3=Color3.fromRGB(220,180,255); nl.TextSize=16
+            nl.Font=Enum.Font.Cartoon; nl.TextStrokeTransparency=0.5
+            nl.TextStrokeColor3=Color3.fromRGB(0,0,0); nl.Parent=bb
+
+            local dl = Instance.new("TextLabel"); dl.Size=UDim2.new(1,0,0.5,0)
+            dl.Position=UDim2.new(0,0,0.5,0); dl.BackgroundTransparency=1; dl.Text="..."
+            dl.TextColor3=Color3.fromRGB(180,140,255); dl.TextSize=14
+            dl.Font=Enum.Font.Cartoon; dl.TextStrokeTransparency=0.5
+            dl.TextStrokeColor3=Color3.fromRGB(0,0,0); dl.Parent=bb
+
+            task.spawn(function()
+                while dl and dl.Parent do
+                    local myR  = getHRP()
+                    local thR  = p.Character and p.Character:FindFirstChild("HumanoidRootPart")
+                    if myR and thR then
+                        dl.Text = string.format("%.1f studs",(myR.Position-thR.Position).Magnitude)
+                    end
+                    task.wait(0.1)
+                end
+            end)
+        end
+    end
+    if p.Character then UpdateESP() end
+    p.CharacterAdded:Connect(function()
+        task.wait(0.5); if ESPEnabled then UpdateESP() end
+    end)
+end
+
+local function enableESP()
+    ESPEnabled = true
+    for _, p in ipairs(Players:GetPlayers()) do CreateAutoESP(p) end
+    Players.PlayerAdded:Connect(function(p) task.wait(1); if ESPEnabled then CreateAutoESP(p) end end)
+end
+
+local function disableESP()
+    ESPEnabled = false
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p.Character then
+            local h = p.Character:FindFirstChild("ESPHighlight"); if h then h:Destroy() end
+            local hd = p.Character:FindFirstChild("Head")
+            if hd then local bb=hd:FindFirstChild("ESPNameTag"); if bb then bb:Destroy() end end
+        end
+    end
+end
+
+-- ─────────────────────────────────────────────
+--  JUMP BOOST  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+RunService.Heartbeat:Connect(function()
+    if not cfg.JumpBoost then return end
+    local hum = getHum(); if not hum then return end
+    hum.UseJumpPower = true; hum.JumpPower = tonumber(cfg.JumpPower) or 50
+end)
+
+-- ─────────────────────────────────────────────
+--  INFINITE JUMP  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+UserInputService.JumpRequest:Connect(function()
+    if not cfg.InfiniteJump then return end
+    local hrp = getHRP(); if not hrp then return end
+    hrp.AssemblyLinearVelocity = Vector3.new(hrp.AssemblyLinearVelocity.X, 50, hrp.AssemblyLinearVelocity.Z)
+end)
+
+-- ─────────────────────────────────────────────
+--  SPIN BOT  (Nine Hub — AlignOrientation)
+-- ─────────────────────────────────────────────
+
+local spinActive     = false
+local spinAngle      = 0
+local spinSpeed      = cfg.SpinSpeed or 20
+local spinAlign      = nil
+local spinAttachment = nil
+local spinConn       = nil
+
+local function setupSpinBot()
+    local char = player.Character; if not char then return end
+    local hrp  = char:FindFirstChild("HumanoidRootPart"); if not hrp then return end
+    if spinAlign      then spinAlign:Destroy()      end
+    if spinAttachment then spinAttachment:Destroy() end
+    spinAttachment = Instance.new("Attachment"); spinAttachment.Parent = hrp
+    spinAlign = Instance.new("AlignOrientation")
+    spinAlign.Attachment0     = spinAttachment
+    spinAlign.Mode            = Enum.OrientationAlignmentMode.OneAttachment
+    spinAlign.Responsiveness  = 30
+    spinAlign.MaxTorque       = math.huge
+    spinAlign.RigidityEnabled = false
+    spinAlign.Enabled         = false
+    spinAlign.Parent          = hrp
+end
+
+local function startSpinBot()
+    setupSpinBot()
+    if spinAlign then spinAlign.Enabled = true end
+    if spinConn  then spinConn:Disconnect() end
+    spinConn = RunService.Heartbeat:Connect(function(dt)
+        if not spinActive then return end
+        if not spinAlign or not spinAlign.Parent then
+            setupSpinBot(); if spinAlign then spinAlign.Enabled = true end; return
+        end
+        spinAngle = spinAngle + spinSpeed * dt
+        spinAlign.CFrame = CFrame.Angles(0, spinAngle, 0)
+    end)
+end
+
+local function stopSpinBot()
+    spinActive = false
+    if spinConn  then spinConn:Disconnect(); spinConn = nil end
+    if spinAlign then spinAlign.Enabled = false end
+end
+
+-- ─────────────────────────────────────────────
+--  FLOAT  (from KTM_DUELS — instant jump up)
+-- ─────────────────────────────────────────────
+
+local function startFloat()
+    local hrp = getHRP(); if not hrp then return end
+    hrp.CFrame = CFrame.new(hrp.Position + Vector3.new(0, tonumber(cfg.FloatHeight) or 8, 0))
+    hrp.AssemblyLinearVelocity = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z)
+end
+local function stopFloat() end
+
+-- ─────────────────────────────────────────────
+--  DODGE  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+local function startDodge()
+    local hrp = getHRP(); if not hrp then return end
+    hrp.CFrame = CFrame.new(hrp.Position + Vector3.new(0, tonumber(cfg.DodgeHeight) or 7, 0))
+    hrp.AssemblyLinearVelocity = Vector3.new(hrp.AssemblyLinearVelocity.X, 0, hrp.AssemblyLinearVelocity.Z)
+    cfg.Dodge = false
+end
+
+-- ─────────────────────────────────────────────
+--  LOW GRAVITY  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+local gravAttach, gravForce = nil, nil
+local function applyLowGrav()
+    if gravAttach then gravAttach:Destroy(); gravAttach = nil end
+    if gravForce  then gravForce:Destroy();  gravForce  = nil end
+    if not cfg.LowGravity then return end
+    local hrp = getHRP(); if not hrp then return end
+    gravAttach = Instance.new("Attachment"); gravAttach.Parent = hrp
+    gravForce  = Instance.new("VectorForce")
+    gravForce.Attachment0 = gravAttach; gravForce.RelativeTo = Enum.ActuatorRelativeTo.World
+    gravForce.ApplyAtCenterOfMass = true; gravForce.Parent = hrp
+    local pct  = tonumber(cfg.GravityPercent) or 70
+    gravForce.Force = Vector3.new(0, hrp.AssemblyMass * workspace.Gravity * (pct / 100), 0)
+end
+
+-- ─────────────────────────────────────────────
+--  OPTIMIZER  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+local savedParts, savedEffects = {}, {}
+local function enableOptimizer()
+    savedParts, savedEffects = {}, {}
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("BasePart") then
+            savedParts[obj] = {Material=obj.Material,Reflectance=obj.Reflectance,CastShadow=obj.CastShadow}
+            obj.Material=Enum.Material.Plastic; obj.Reflectance=0; obj.CastShadow=false
+        elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Smoke") or obj:IsA("Fire") then
+            savedEffects[obj]=obj.Enabled; obj.Enabled=false
+        end
+    end
+end
+local function disableOptimizer()
+    for obj, d in pairs(savedParts) do
+        if obj and obj.Parent then obj.Material=d.Material; obj.Reflectance=d.Reflectance; obj.CastShadow=d.CastShadow end
+    end
+    for obj, s in pairs(savedEffects) do if obj and obj.Parent then obj.Enabled=s end end
+end
+
+-- ─────────────────────────────────────────────
+--  UNWALK  (Nine Hub version)
+-- ─────────────────────────────────────────────
+
+local unwalkConn = nil
+local function startUnwalk()
+    if unwalkConn then unwalkConn:Disconnect() end
+    unwalkConn = RunService.Heartbeat:Connect(function()
+        if not cfg.Unwalk then return end
+        local char = player.Character; if not char then return end
+        local hum  = char:FindFirstChildOfClass("Humanoid"); if not hum then return end
+        local anim = hum:FindFirstChildOfClass("Animator"); if not anim then return end
+        for _, t in pairs(anim:GetPlayingAnimationTracks()) do t:Stop() end
+    end)
+end
+local function stopUnwalk()
+    if unwalkConn then unwalkConn:Disconnect(); unwalkConn = nil end
+end
+
+-- ─────────────────────────────────────────────
+--  HARD HIT  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+RunService.Heartbeat:Connect(function()
+    if not cfg.HardHit then return end
+    local hrp = getHRP(); if not hrp then return end
+    local r = tonumber(cfg.HardHitRadius) or 10
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local ph = p.Character:FindFirstChild("HumanoidRootPart")
+            if ph and (hrp.Position - ph.Position).Magnitude <= r then
+                local hum = p.Character:FindFirstChildOfClass("Humanoid")
+                if hum then hum:TakeDamage(1) end
+            end
+        end
+    end
+end)
+
+-- ─────────────────────────────────────────────
+--  BAT AIMBOT / SPAM BAT  (from KTM_DUELS)
+-- ─────────────────────────────────────────────
+
+local batCD = false
+local function getBat()
+    local char = player.Character; if not char then return nil end
+    for _, t in ipairs(char:GetChildren()) do
+        if t:IsA("Tool") and t.Name:lower():find("bat") then return t end
+    end
+    local bp = player:FindFirstChild("Backpack")
+    if bp then
+        for _, t in ipairs(bp:GetChildren()) do
+            if t:IsA("Tool") and t.Name:lower():find("bat") then t.Parent = char; return t end
+        end
+    end
+end
+local function tryHit()
+    if batCD then return end; batCD = true
+    local bat = getBat()
+    if bat then
+        pcall(function() bat:Activate() end)
+        pcall(function()
+            local ev = bat:FindFirstChildWhichIsA("RemoteEvent")
+            if ev then ev:FireServer() end
+        end)
+    end
+    task.delay(0.08, function() batCD = false end)
+end
+local function closestPlayer()
+    local hrp = getHRP(); if not hrp then return nil, math.huge end
+    local best, bestD = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= player and p.Character then
+            local ph = p.Character:FindFirstChild("HumanoidRootPart")
+            if ph then
+                local d = (hrp.Position - ph.Position).Magnitude
+                if d < bestD then bestD = d; best = p end
+            end
+        end
+    end
+    return best, bestD
+end
+RunService.Heartbeat:Connect(function()
+    if not cfg.BatAimbot and not cfg.SpamBat then return end
+    local best, dist = closestPlayer()
+    if cfg.BatAimbot and best and dist <= (tonumber(cfg.BatRadius) or 20) then
+        local tHRP = best.Character and best.Character:FindFirstChild("HumanoidRootPart")
+        if tHRP then
+            local hrp = getHRP(); if not hrp then return end
+            local front = tHRP.Position + tHRP.CFrame.LookVector * 1.5
+            local dir = Vector3.new(front.X-hrp.Position.X, 0, front.Z-hrp.Position.Z)
+            if dir.Magnitude > 0.1 then
+                hrp.AssemblyLinearVelocity = Vector3.new(dir.Unit.X*56.5, hrp.AssemblyLinearVelocity.Y, dir.Unit.Z*56.5)
+            end
+            tryHit()
+        end
+    elseif cfg.SpamBat then tryHit() end
+end)
+
+-- ─────────────────────────────────────────────
+--  AUTO STEAL  (from KTM_DUELS — fireproximityprompt)
+-- ─────────────────────────────────────────────
+
+local stealActive = false
+local stealConn   = nil
+
+local function getPromptPos(prompt)
+    if not prompt or not prompt.Parent then return nil end
+    local p = prompt.Parent
+    if p:IsA("BasePart") then return p.Position
+    elseif p:IsA("Attachment") then return p.WorldPosition
+    elseif p:IsA("Model") then return p.PrimaryPart and p.PrimaryPart.Position end
+end
+local function resetSteal() isStealing = false end
+local function doSteal(prompt)
+    if isStealing then return end; isStealing = true
+    task.spawn(function()
+        task.wait(0.02)
+        if not stealActive or not prompt or not prompt.Parent then resetSteal(); return end
+        local char = player.Character
+        local hrp  = char and char:FindFirstChild("HumanoidRootPart")
+        local pos  = getPromptPos(prompt)
+        if not hrp or not pos or (hrp.Position-pos).Magnitude > (cfg.StealRadius or 30) then
+            resetSteal(); return
+        end
+        pcall(function() fireproximityprompt(prompt) end)
+        task.wait(0.05)
+        pcall(function() fireproximityprompt(prompt) end)
+        resetSteal()
+        -- Auto carry mode on after successful steal
+        task.delay(0.2, function()
+            isCarrying = true
+            if _G.KTM_refreshCarryBtn then _G.KTM_refreshCarryBtn() end
+            if _G.KTM_syncCarryQuick  then _G.KTM_syncCarryQuick()  end
+        end)
+    end)
+end
+local function startStealLoop()
+    if stealConn then stealConn:Disconnect() end
+    stealConn = RunService.Heartbeat:Connect(function()
+        if not stealActive or isStealing then return end
+        local char = player.Character
+        local hrp  = char and char:FindFirstChild("HumanoidRootPart"); if not hrp then return end
+        local nearest, nearestDist = nil, cfg.StealRadius or 30
+        for _, d in pairs(workspace:GetDescendants()) do
+            if d:IsA("ProximityPrompt") and d.Enabled and d.ActionText == "Steal" then
+                local pos = getPromptPos(d)
+                if pos then
+                    local dist = (hrp.Position - pos).Magnitude
+                    if dist <= nearestDist then nearestDist = dist; nearest = d end
+                end
+            end
+        end
+        if nearest then doSteal(nearest) end
+    end)
+end
+startStealLoop()
+
+-- ─────────────────────────────────────────────
+--  STEAL SPEED  (Nine Hub — move-speed boost)
+-- ─────────────────────────────────────────────
+
+local stealSpeedActive  = false
+local stealSpeedConn    = nil
+local STEAL_SPEED_VALUE = cfg.StealSpeedVal or 29
+
+local function startStealSpeed()
+    if stealSpeedConn then stealSpeedConn:Disconnect() end
+    stealSpeedConn = RunService.Heartbeat:Connect(function()
+        if not stealSpeedActive then return end
+        local char = player.Character; if not char then return end
+        local hum  = char:FindFirstChildOfClass("Humanoid")
+        local root = char:FindFirstChild("HumanoidRootPart")
+        if not hum or not root then return end
+        if hum.MoveDirection.Magnitude > 0.1 then
+            local d = hum.MoveDirection.Unit
+            root.AssemblyLinearVelocity = Vector3.new(
+                d.X*STEAL_SPEED_VALUE, root.AssemblyLinearVelocity.Y, d.Z*STEAL_SPEED_VALUE)
+        end
+    end)
+end
+local function stopStealSpeed()
+    if stealSpeedConn then stealSpeedConn:Disconnect(); stealSpeedConn = nil end
+end
+
+-- ─────────────────────────────────────────────
+--  TP LEFT / RIGHT  (from KTM_DUELS — exact sequence)
+-- ─────────────────────────────────────────────
+
+local TP_A  = Vector3.new(-472.60,-7.00, 57.52)
+local TP_B1 = Vector3.new(-472.65,-7.00, 95.69)
+local TP_B2 = Vector3.new(-471.76,-7.00, 26.22)
+local TP_F1 = Vector3.new(-483.59,-5.04,104.24)
+local TP_F2 = Vector3.new(-483.51,-5.10, 18.89)
+
+local isTeleporting = false
+local hasRecovered  = true
+
+local function tpMoveTo(pos)
+    local char = player.Character; if not char then return end
+    char:PivotTo(CFrame.new(pos))
+    local hrp = char:FindFirstChild("HumanoidRootPart")
+    if hrp then hrp.AssemblyLinearVelocity = Vector3.new(0,0,0) end
+end
+local function executeTpSequence(side)
+    isTeleporting = true; hasRecovered = false
+    tpMoveTo(TP_A); task.wait(0.12)
+    tpMoveTo(side=="Left" and TP_B1 or TP_B2); task.wait(0.12)
+    tpMoveTo(side=="Left" and TP_F1 or TP_F2)
+    isTeleporting = false
+end
+RunService.Heartbeat:Connect(function()
+    local char = player.Character
+    local hum  = char and char:FindFirstChildOfClass("Humanoid"); if not hum then return end
+    local state = hum:GetState()
+    local isRag = state==Enum.HumanoidStateType.Physics
+               or state==Enum.HumanoidStateType.Ragdoll
+               or state==Enum.HumanoidStateType.FallingDown
+    if not isRag then hasRecovered = true end
+    if not isTeleporting and hasRecovered and isRag then
+        if cfg.AutoTpLeft  then task.spawn(function() executeTpSequence("Left")  end)
+        elseif cfg.AutoTpRight then task.spawn(function() executeTpSequence("Right") end) end
+    end
+end)
+
+-- ─────────────────────────────────────────────
+--  AUTO PLAY LEFT / RIGHT  (from KTM_DUELS — 4-phase)
+-- ─────────────────────────────────────────────
+
+local L1     = Vector3.new(-476.48,-6.28, 92.73)
+local LEND   = Vector3.new(-483.12,-4.95, 94.80)
+local LFINAL = Vector3.new(-473.38,-8.40, 22.34)
+local R1     = Vector3.new(-476.16,-6.52, 25.62)
+local REND   = Vector3.new(-483.04,-5.09, 23.14)
+local RFINAL = Vector3.new(-476.17,-7.91, 97.91)
+local FSPD, RSPD = cfg.AutoPlayFSPD or 59, cfg.AutoPlayRSPD or 30
+
+local aplConn, aprConn   = nil, nil
+local aplOn,   aprOn     = false, false
+local aplPhase, aprPhase = 1, 1
+
+local function stopAutoPlayLeft()
+    if aplConn then aplConn:Disconnect(); aplConn=nil end
+    aplPhase=1; aplOn=false
+    local h=getHum(); if h then h:Move(Vector3.zero,false) end
+end
+local function stopAutoPlayRight()
+    if aprConn then aprConn:Disconnect(); aprConn=nil end
+    aprPhase=1; aprOn=false
+    local h=getHum(); if h then h:Move(Vector3.zero,false) end
+end
+
+local function startAutoPlayLeft()
+    if aplConn then aplConn:Disconnect() end; aplPhase=1
+    aplConn=RunService.Heartbeat:Connect(function()
+        if not aplOn then return end
+        local h,hum=getHRP(),getHum(); if not h or not hum then return end
+        if aplPhase==1 then
+            local d=Vector3.new(L1.X-h.Position.X,0,L1.Z-h.Position.Z)
+            if d.Magnitude<1 then aplPhase=2; return end
+            local md=d.Unit; hum:Move(md,false)
+            h.AssemblyLinearVelocity=Vector3.new(md.X*FSPD,h.AssemblyLinearVelocity.Y,md.Z*FSPD)
+        elseif aplPhase==2 then
+            local d=Vector3.new(LEND.X-h.Position.X,0,LEND.Z-h.Position.Z)
+            if d.Magnitude<1 then
+                aplPhase=0; hum:Move(Vector3.zero,false); h.AssemblyLinearVelocity=Vector3.new(0,0,0)
+                task.delay(0.1,function() if aplOn then aplPhase=3 end end); return
+            end
+            local md=d.Unit; hum:Move(md,false)
+            h.AssemblyLinearVelocity=Vector3.new(md.X*FSPD,h.AssemblyLinearVelocity.Y,md.Z*FSPD)
+        elseif aplPhase==0 then return
+        elseif aplPhase==3 then
+            local d=Vector3.new(L1.X-h.Position.X,0,L1.Z-h.Position.Z)
+            if d.Magnitude<1 then aplPhase=4; return end
+            local md=d.Unit; hum:Move(md,false)
+            h.AssemblyLinearVelocity=Vector3.new(md.X*RSPD,h.AssemblyLinearVelocity.Y,md.Z*RSPD)
+        elseif aplPhase==4 then
+            local d=Vector3.new(LFINAL.X-h.Position.X,0,LFINAL.Z-h.Position.Z)
+            if d.Magnitude<1 then
+                hum:Move(Vector3.zero,false); h.AssemblyLinearVelocity=Vector3.new(0,0,0)
+                stopAutoPlayLeft(); return
+            end
+            local md=d.Unit; hum:Move(md,false)
+            h.AssemblyLinearVelocity=Vector3.new(md.X*RSPD,h.AssemblyLinearVelocity.Y,md.Z*RSPD)
+        end
+    end)
+end
+
+local function startAutoPlayRight()
+    if aprConn then aprConn:Disconnect() end; aprPhase=1
+    aprConn=RunService.Heartbeat:Connect(function()
+        if not aprOn then return end
+        local h,hum=getHRP(),getHum(); if not h or not hum then return end
+        if aprPhase==1 then
+            local d=Vector3.new(R1.X-h.Position.X,0,R1.Z-h.Position.Z)
+            if d.Magnitude<1 then aprPhase=2; return end
+            local md=d.Unit; hum:Move(md,false)
+            h.AssemblyLinearVelocity=Vector3.new(md.X*FSPD,h.AssemblyLinearVelocity.Y,md.Z*FSPD)
+        elseif aprPhase==2 then
+            local d=Vector3.new(REND.X-h.Position.X,0,REND.Z-h.Position.Z)
+            if d.Magnitude<1 then
+                aprPhase=0; hum:Move(Vector3.zero,false); h.AssemblyLinearVelocity=Vector3.new(0,0,0)
+                task.delay(0.1,function() if aprOn then aprPhase=3 end end); return
+            end
+            local md=d.Unit; hum:Move(md,false)
+            h.AssemblyLinearVelocity=Vector3.new(md.X*FSPD,h.AssemblyLinearVelocity.Y,md.Z*FSPD)
+        elseif aprPhase==0 then return
+        elseif aprPhase==3 then
+            local d=Vector3.new(R1.X-h.Position.X,0,R1.Z-h.Position.Z)
+            if d.Magnitude<1 then aprPhase=4; return end
+            local md=d.Unit; hum:Move(md,false)
+            h.AssemblyLinearVelocity=Vector3.new(md.X*RSPD,h.AssemblyLinearVelocity.Y,md.Z*RSPD)
+        elseif aprPhase==4 then
+            local d=Vector3.new(RFINAL.X-h.Position.X,0,RFINAL.Z-h.Position.Z)
+            if d.Magnitude<1 then
+                hum:Move(Vector3.zero,false); h.AssemblyLinearVelocity=Vector3.new(0,0,0)
+                stopAutoPlayRight(); return
+            end
+            local md=d.Unit; hum:Move(md,false)
+            h.AssemblyLinearVelocity=Vector3.new(md.X*RSPD,h.AssemblyLinearVelocity.Y,md.Z*RSPD)
+        end
+    end)
+end
+
+-- ─────────────────────────────────────────────
+--  AUTO GRAB  (from KTM_DUELS — 22S callback-based)
+-- ─────────────────────────────────────────────
+
+local grabActive   = false
+local grabConn     = nil
+local grabStealing = false
+local grabAnimalCache = {}
+local grabPromptCache = {}
+local grabStealCache  = {}
+
+local function grabHRP()
+    local c=player.Character; if not c then return nil end
+    return c:FindFirstChild("HumanoidRootPart") or c:FindFirstChild("UpperTorso")
+end
+local function grabIsMyBase(plotName)
+    local plots=workspace:FindFirstChild("Plots"); local plot=plots and plots:FindFirstChild(plotName)
+    if not plot then return false end
+    local sign=plot:FindFirstChild("PlotSign"); if not sign then return false end
+    local yb=sign:FindFirstChild("YourBase")
+    return yb and yb:IsA("BillboardGui") and yb.Enabled==true
+end
+local function grabScanPlot(plot)
+    if not plot or not plot:IsA("Model") then return end
+    if grabIsMyBase(plot.Name) then return end
+    local podiums=plot:FindFirstChild("AnimalPodiums"); if not podiums then return end
+    for _,pod in ipairs(podiums:GetChildren()) do
+        if pod:IsA("Model") and pod:FindFirstChild("Base") then
+            local name="Unknown"
+            local spawn=pod.Base:FindFirstChild("Spawn")
+            if spawn then
+                for _,child in ipairs(spawn:GetChildren()) do
+                    if child:IsA("Model") and child.Name~="PromptAttachment" then name=child.Name; break end
+                end
+            end
+            table.insert(grabAnimalCache,{name=name,plot=plot.Name,slot=pod.Name,
+                worldPosition=pod:GetPivot().Position,uid=plot.Name.."_"..pod.Name})
+        end
+    end
+end
+local function grabFindPrompt(ad)
+    if not ad then return nil end
+    local cp=grabPromptCache[ad.uid]; if cp and cp.Parent then return cp end
+    local plots=workspace:FindFirstChild("Plots"); if not plots then return nil end
+    local plot=plots:FindFirstChild(ad.plot); if not plot then return nil end
+    local pods=plot:FindFirstChild("AnimalPodiums"); if not pods then return nil end
+    local pod=pods:FindFirstChild(ad.slot); if not pod then return nil end
+    local base=pod:FindFirstChild("Base"); if not base then return nil end
+    local spn=base:FindFirstChild("Spawn"); if not spn then return nil end
+    local att=spn:FindFirstChild("PromptAttachment"); if not att then return nil end
+    for _,p in ipairs(att:GetChildren()) do
+        if p:IsA("ProximityPrompt") then grabPromptCache[ad.uid]=p; return p end
+    end
+end
+local function grabBuildCallbacks(prompt)
+    if grabStealCache[prompt] then return end
+    local data={holdCallbacks={},triggerCallbacks={},ready=true}
+    local ok1,c1=pcall(getconnections,prompt.PromptButtonHoldBegan)
+    if ok1 and type(c1)=="table" then
+        for _,conn in ipairs(c1) do if type(conn.Function)=="function" then table.insert(data.holdCallbacks,conn.Function) end end
+    end
+    local ok2,c2=pcall(getconnections,prompt.Triggered)
+    if ok2 and type(c2)=="table" then
+        for _,conn in ipairs(c2) do if type(conn.Function)=="function" then table.insert(data.triggerCallbacks,conn.Function) end end
+    end
+    if #data.holdCallbacks>0 or #data.triggerCallbacks>0 then grabStealCache[prompt]=data end
+end
+local function grabExecSteal(prompt)
+    local data=grabStealCache[prompt]; if not data or not data.ready then return false end
+    data.ready=false; grabStealing=true
+    task.spawn(function()
+        for _,fn in ipairs(data.holdCallbacks) do task.spawn(fn) end
+        task.wait(0.2)
+        for _,fn in ipairs(data.triggerCallbacks) do task.spawn(fn) end
+        task.wait(0.01); data.ready=true; task.wait(0.01); grabStealing=false
+        -- Auto carry mode on after successful grab
+        task.delay(0.2, function()
+            isCarrying = true
+            if _G.KTM_refreshCarryBtn then _G.KTM_refreshCarryBtn() end
+            if _G.KTM_syncCarryQuick  then _G.KTM_syncCarryQuick()  end
+        end)
+    end)
+    return true
+end
+local function grabNearestAnimal()
+    local hrp=grabHRP(); if not hrp then return nil end
+    local best,bestD=nil,math.huge
+    for _,ad in ipairs(grabAnimalCache) do
+        if not grabIsMyBase(ad.plot) and ad.worldPosition then
+            local d=(hrp.Position-ad.worldPosition).Magnitude
+            if d<bestD then bestD=d; best=ad end
+        end
+    end
+    return best
+end
+local function startGrabLoop()
+    if grabConn then grabConn:Disconnect() end
+    grabConn=RunService.Heartbeat:Connect(function()
+        if not grabActive or grabStealing then return end
+        local target=grabNearestAnimal(); if not target then return end
+        local hrp=grabHRP(); if not hrp then return end
+        if (hrp.Position-target.worldPosition).Magnitude>8 then return end
+        local prompt=grabPromptCache[target.uid]
+        if not prompt or not prompt.Parent then prompt=grabFindPrompt(target) end
+        if prompt then grabBuildCallbacks(prompt); grabExecSteal(prompt) end
+    end)
+end
+task.spawn(function()
+    task.wait(2)
+    local plots=workspace:WaitForChild("Plots",10); if not plots then return end
+    for _,p in ipairs(plots:GetChildren()) do if p:IsA("Model") then grabScanPlot(p) end end
+    plots.ChildAdded:Connect(function(p) if p:IsA("Model") then task.wait(0.5); grabScanPlot(p) end end)
+    task.spawn(function()
+        while task.wait(5) do
+            grabAnimalCache={}
+            for _,p in ipairs(plots:GetChildren()) do if p:IsA("Model") then grabScanPlot(p) end end
+        end
+    end)
+end)
+startGrabLoop()
+
+-- ─────────────────────────────────────────────
+--  TAUNT SPAM  (Nine Hub — sends "KTM duels")
+-- ─────────────────────────────────────────────
+
+local tauntActive = false
+local tauntLoop   = nil
+
+local function startTaunt()
+    if tauntLoop then task.cancel(tauntLoop) end
+    tauntLoop = task.spawn(function()
+        while tauntActive do
+            local TCS = game:GetService("TextChatService")
+            local ok = pcall(function()
+                local ch = TCS.TextChannels:FindFirstChild("RBXGeneral")
+                if ch then ch:SendAsync("KTM DUELS ON TOP") end
+            end)
+            if not ok then
+                pcall(function()
+                    local rep = game:GetService("ReplicatedStorage")
+                    local ev  = rep:FindFirstChild("DefaultChatSystemChatEvents")
+                    if ev then ev=ev:FindFirstChild("SayMessageRequest"); if ev then ev:FireServer("KTM DUELS ON TOP","All") end end
+                end)
+            end
+            task.wait(0.5)
+        end
+    end)
+end
+local function stopTaunt()
+    tauntActive = false
+    if tauntLoop then task.cancel(tauntLoop); tauntLoop = nil end
+end
+
+-- ─────────────────────────────────────────────
+--  THEME  (exact MG Duels palette)
+-- ─────────────────────────────────────────────
+
+local THEME = {
+    -- White & purple glow
+    bg          = Color3.new(0.96, 0.95, 1.00),   -- near-white background
+    header      = Color3.new(0.92, 0.90, 1.00),   -- soft white-purple header
+    row         = Color3.new(1.00, 1.00, 1.00),   -- pure white row
+    rowStroke   = Color3.new(0.65, 0.30, 1.00),   -- vivid purple stroke
+    toggleOff   = Color3.new(0.82, 0.78, 0.92),   -- light grey-purple off
+    toggleBall  = Color3.new(0.60, 0.55, 0.75),   -- muted ball
+    input       = Color3.new(0.94, 0.92, 1.00),   -- light input bg
+    inputStroke = Color3.new(0.60, 0.20, 1.00),   -- purple input glow
+    text        = Color3.new(0.15, 0.05, 0.35),   -- deep purple text (readable on white)
+    primary     = Color3.new(0.55, 0.10, 1.00),   -- vivid violet
+    secondary   = Color3.new(0.30, 0.60, 1.00),   -- electric blue
+    accent      = Color3.new(0.85, 0.20, 1.00),   -- magenta burst
+    footer      = Color3.new(0.90, 0.88, 1.00),   -- footer white-purple
+    sideHandle  = Color3.new(0.88, 0.84, 1.00),   -- handle lavender
+    white       = Color3.new(1, 1, 1),
+    black       = Color3.new(0, 0, 0),
+}
+
+-- ─────────────────────────────────────────────
+--  GUI SIZE
+-- ─────────────────────────────────────────────
+
+local uiScale      -- reference to UIScale inside panel
+
+local function applyUISize()
+    local scale = math.clamp((cfg.GUISize or 100) / 100, 0.10, 2.0)
+    if uiScale then uiScale.Scale = scale end
+end
+
+-- ─────────────────────────────────────────────
+--  TOGGLE REF SYSTEM
+-- ─────────────────────────────────────────────
+
+local toggleRefs = {}
+
+-- ─────────────────────────────────────────────
+--  UI HELPERS
+-- ─────────────────────────────────────────────
+
+local BUBBLE = 14  -- bubbly corner radius for all rectangular shapes
+
+local function addCorner(parent, radius)
+    local c = Instance.new("UICorner")
+    c.CornerRadius = UDim.new(0, radius or BUBBLE)
+    c.Parent = parent
+    return c
+end
+
+local function addStroke(parent, color, thickness)
+    local s = Instance.new("UIStroke")
+    s.Color     = color or THEME.primary
+    s.Thickness = thickness or 1
+    s.Parent    = parent
+    return s
+end
+
+-- Pill toggle (anchored right edge of row) — smooth tween animation
+local function createToggle(parent, state, onChange)
+    local btn = Instance.new("TextButton")
+    btn.Size             = UDim2.fromOffset(46, 24)
+    btn.AnchorPoint      = Vector2.new(1, 0.5)
+    btn.Position         = UDim2.new(1, -8, 0.5, 0)
+    btn.BackgroundColor3 = THEME.toggleOff
+    btn.Text             = ""
+    btn.BorderSizePixel  = 0
+    btn.AutoButtonColor  = false
+    btn.Parent           = parent
+    addCorner(btn, 12)
+
+    local ball = Instance.new("Frame")
+    ball.Size             = UDim2.fromOffset(18, 18)
+    ball.Position         = UDim2.new(0, 3, 0.5, -9)
+    ball.BackgroundColor3 = THEME.toggleBall
+    ball.BorderSizePixel  = 0
+    ball.Parent           = btn
+    addCorner(ball, 9)
+
+    toggleRefs[state] = { btn = btn, ball = ball, onChange = onChange }
+
+    local TWEEN = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+    local function refresh(instant)
+        if state.enabled then
+            local onCol = Color3.new(0.55, 0.15, 1.00)  -- galaxy violet
+            if instant then
+                btn.BackgroundColor3  = onCol
+                ball.BackgroundColor3 = Color3.new(1, 0.92, 1)
+                ball.Position         = UDim2.new(1, -21, 0.5, -9)
+            else
+                TweenService:Create(btn,  TWEEN, {BackgroundColor3 = onCol}):Play()
+                TweenService:Create(ball, TWEEN, {
+                    BackgroundColor3 = Color3.new(1, 0.92, 1),
+                    Position = UDim2.new(1, -21, 0.5, -9)
+                }):Play()
+            end
+        else
+            if instant then
+                btn.BackgroundColor3  = THEME.toggleOff
+                ball.BackgroundColor3 = THEME.toggleBall
+                ball.Position         = UDim2.new(0, 3, 0.5, -9)
+            else
+                TweenService:Create(btn,  TWEEN, {BackgroundColor3 = THEME.toggleOff}):Play()
+                TweenService:Create(ball, TWEEN, {
+                    BackgroundColor3 = THEME.toggleBall,
+                    Position = UDim2.new(0, 3, 0.5, -9)
+                }):Play()
+            end
+        end
+    end
+    refresh(true)  -- instant on first load
+
+    btn.MouseButton1Click:Connect(function()
+        state.enabled = not state.enabled
+        refresh(false)  -- animated on click
+        if onChange then onChange(state.enabled) end
+    end)
+    return btn
+end
+
+-- Number input box
+local function createInput(parent, default, onChange)
+    local box = Instance.new("TextBox")
+    box.Size              = UDim2.fromOffset(52, 24)
+    box.AnchorPoint       = Vector2.new(1, 0.5)
+    box.Position          = UDim2.new(1, -62, 0.5, 0)
+    box.BackgroundColor3  = THEME.input
+    box.Text              = tostring(default)
+    box.TextColor3        = THEME.primary
+    box.PlaceholderText   = tostring(default)
+    box.PlaceholderColor3 = Color3.new(0.313726, 0.313726, 0.352941)
+    box.TextSize          = 11
+    box.Font              = Enum.Font.GothamBold
+    box.TextXAlignment    = Enum.TextXAlignment.Center
+    box.ClearTextOnFocus  = false
+    box.BorderSizePixel   = 0
+    box.Parent            = parent
+    addCorner(box, 8)
+    addStroke(box, THEME.inputStroke)
+
+    box.FocusLost:Connect(function()
+        local n = tonumber(box.Text)
+        if n then
+            if onChange then onChange(n) end
+        else
+            box.Text = tostring(default)
+        end
+    end)
+    return box
+end
+
+-- Feature row — fills full width of its UIListLayout parent
+local function createRow(parent, emoji, label, state, hasInput, inputDefault, onChange)
+    local row = Instance.new("Frame")
+    row.Size             = UDim2.new(1, 0, 0, 46)
+    row.BackgroundColor3 = THEME.row
+    row.BorderSizePixel  = 0
+    row.Parent           = parent
+    addCorner(row, BUBBLE)
+    local rowStroke = addStroke(row, THEME.rowStroke, 1)
+
+    -- White & purple glow gradient on row background
+    local rowGrad = Instance.new("UIGradient", row)
+    rowGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.0, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.5, Color3.new(0.97, 0.95, 1.00)),
+        ColorSequenceKeypoint.new(1.0, Color3.new(1.00, 1.00, 1.00)),
+    })
+    rowGrad.Rotation = 90
+
+    -- Smooth hover / press (does NOT block child clicks)
+    row.MouseEnter:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.12, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = Color3.new(0.92, 0.88, 1.00)
+        }):Play()
+        TweenService:Create(rowStroke, TweenInfo.new(0.12), {
+            Color = THEME.primary, Thickness = 1.5
+        }):Play()
+    end)
+    row.MouseLeave:Connect(function()
+        TweenService:Create(row, TweenInfo.new(0.18, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = THEME.row
+        }):Play()
+        TweenService:Create(rowStroke, TweenInfo.new(0.18), {
+            Color = THEME.rowStroke, Thickness = 1
+        }):Play()
+    end)
+    row.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            TweenService:Create(row, TweenInfo.new(0.06, Enum.EasingStyle.Quad), {
+                BackgroundColor3 = Color3.new(0.85, 0.78, 1.00)
+            }):Play()
+        end
+    end)
+    row.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            TweenService:Create(row, TweenInfo.new(0.12, Enum.EasingStyle.Quad), {
+                BackgroundColor3 = Color3.new(0.92, 0.88, 1.00)
+            }):Play()
+        end
+    end)
+
+    local icon = Instance.new("TextLabel")
+    icon.Size                = UDim2.fromOffset(28, 28)
+    icon.Position            = UDim2.fromOffset(10, 9)
+    icon.Text                = emoji
+    icon.TextSize            = 17
+    icon.BackgroundTransparency = 1
+    icon.Font                = Enum.Font.GothamBold
+    icon.TextColor3          = THEME.primary
+    icon.Parent              = row
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Position        = UDim2.fromOffset(42, 0)
+    nameLbl.Size            = UDim2.new(1, -100, 1, 0)
+    nameLbl.Text            = label
+    nameLbl.TextColor3      = THEME.text
+    nameLbl.TextSize        = 11
+    nameLbl.Font            = Enum.Font.GothamMedium
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.TextXAlignment  = Enum.TextXAlignment.Left
+    nameLbl.Parent          = row
+
+    if hasInput then
+        createInput(row, inputDefault, function(val)
+            state.value = val
+            if onChange then onChange(state.enabled) end
+        end)
+        createToggle(row, state, onChange)
+    else
+        createToggle(row, state, onChange)
+    end
+
+    return row
+end
+
+-- ─────────────────────────────────────────────
+--  ANIMATED BORDER GRADIENT
+-- ─────────────────────────────────────────────
+
+local function buildBorderGradient(panel)
+    local border = Instance.new("Frame")
+    border.Size             = UDim2.new(1, 4, 1, 4)
+    border.Position         = UDim2.fromOffset(-2, -2)
+    border.BackgroundColor3 = THEME.primary
+    border.ZIndex           = 0
+    border.Parent           = panel
+    addCorner(border, 20)
+
+    -- Galaxy gradient: deep purples + nebula blues + white comet core
+    local gradient = Instance.new("UIGradient")
+    gradient.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(0.55, 0.10, 1.00)),
+        ColorSequenceKeypoint.new(0.15, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.30, Color3.new(0.75, 0.30, 1.00)),
+        ColorSequenceKeypoint.new(0.45, Color3.new(1.00, 1.00, 1.00)),  -- white core
+        ColorSequenceKeypoint.new(0.55, Color3.new(0.85, 0.40, 1.00)),
+        ColorSequenceKeypoint.new(0.70, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.85, Color3.new(0.60, 0.15, 1.00)),
+        ColorSequenceKeypoint.new(1.00, Color3.new(1.00, 1.00, 1.00)),
+    })
+    gradient.Rotation = 0
+    gradient.Parent   = border
+    return gradient
+end
+
+-- ─────────────────────────────────────────────
+--  SPARKLE PARTICLES
+-- ─────────────────────────────────────────────
+
+-- Galaxy starfield: drifting stars in nebula colors
+local STAR_COLORS = {
+    Color3.new(0.65, 0.25, 1.00),   -- vivid purple
+    Color3.new(0.80, 0.50, 1.00),   -- light purple
+    Color3.new(0.50, 0.10, 0.90),   -- deep purple
+    Color3.new(0.85, 0.60, 1.00),   -- lavender
+    Color3.new(0.75, 0.35, 1.00),   -- mid purple
+    Color3.new(0.90, 0.70, 1.00),   -- pale lavender
+    Color3.new(0.55, 0.15, 1.00),   -- vivid violet
+}
+
+local function buildParticles(container)
+    local stars = {}
+    local rng   = Random.new()
+    for i = 1, 55 do
+        -- Mix of small bright stars and larger glowing ones
+        local big = i <= 15
+        local sz  = big and rng:NextInteger(7, 12) or rng:NextInteger(3, 6)
+        local dot = Instance.new("Frame")
+        dot.Size             = UDim2.fromOffset(sz, sz)
+        dot.Position         = UDim2.new(rng:NextNumber(), 0, rng:NextNumber(), 0)
+        dot.BackgroundColor3 = STAR_COLORS[rng:NextInteger(1, #STAR_COLORS)]
+        dot.BackgroundTransparency = big and rng:NextNumber(0.35, 0.55) or rng:NextNumber(0.45, 0.65)
+        dot.ZIndex           = 2
+        dot.BorderSizePixel  = 0
+        dot.Parent           = container
+        addCorner(dot, 99)
+        table.insert(stars, {
+            frame  = dot,
+            x      = rng:NextNumber(),
+            y      = rng:NextNumber(),
+            speedY = big and rng:NextNumber(0.18, 0.38) or rng:NextNumber(0.12, 0.26), -- faster fall
+            speedX = rng:NextNumber(-0.008, 0.008),
+            phase  = rng:NextNumber(0, math.pi * 2),
+            baseT  = big and rng:NextNumber(0.0, 0.25) or rng:NextNumber(0.1, 0.45),
+        })
+    end
+    return stars
+end
+
+-- ─────────────────────────────────────────────
+--  FPS / PING HUD  (draggable)
+-- ─────────────────────────────────────────────
+
+local function buildFpsPingHUD(screenGui)
+    local hudFrame = Instance.new("Frame")
+    hudFrame.Name             = "KTM_HudFrame"
+    hudFrame.Size             = UDim2.fromOffset(100, 84)
+    hudFrame.Position         = UDim2.new(0.5, -50, 0, 12)
+    hudFrame.BackgroundTransparency = 1
+    hudFrame.ZIndex           = 495
+    hudFrame.Active           = true
+    hudFrame.Parent           = screenGui
+
+    local hDrag, hDragInput, hDragStart, hStartPos
+    hudFrame.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            hDrag = true; hDragStart = inp.Position; hStartPos = hudFrame.Position
+        end
+    end)
+    hudFrame.InputChanged:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
+            hDragInput = inp
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if inp == hDragInput and hDrag then
+            local d = inp.Position - hDragStart
+            hudFrame.Position = UDim2.new(hStartPos.X.Scale, hStartPos.X.Offset + d.X, hStartPos.Y.Scale, hStartPos.Y.Offset + d.Y)
+        end
+    end)
+    hudFrame.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            hDrag = false
+        end
+    end)
+
+    local outerBorder = Instance.new("Frame")
+    outerBorder.Size = UDim2.fromOffset(96, 62); outerBorder.Position = UDim2.fromOffset(2, 18)
+    outerBorder.ZIndex = 499; outerBorder.BorderSizePixel = 0; outerBorder.Parent = hudFrame
+    addCorner(outerBorder, BUBBLE)
+
+    -- Animated purple/white glow border (matches main panel style)
+    local outerGrad = Instance.new("UIGradient")
+    outerGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.20, Color3.new(0.55, 0.10, 1.00)),
+        ColorSequenceKeypoint.new(0.40, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.60, Color3.new(0.75, 0.30, 1.00)),
+        ColorSequenceKeypoint.new(0.80, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(1.00, Color3.new(0.60, 0.15, 1.00)),
+    })
+    outerGrad.Rotation = 0; outerGrad.Parent = outerBorder
+
+    local card = Instance.new("Frame")
+    card.Size = UDim2.fromOffset(88, 56); card.Position = UDim2.fromOffset(6, 21)
+    card.ZIndex = 500; card.BorderSizePixel = 0; card.Parent = hudFrame
+    addCorner(card, 12)
+
+    -- White/light-purple card background
+    local cardGrad = Instance.new("UIGradient")
+    cardGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.0, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.5, Color3.new(0.96, 0.93, 1.00)),
+        ColorSequenceKeypoint.new(1.0, Color3.new(0.98, 0.96, 1.00)),
+    })
+    cardGrad.Rotation = 135; cardGrad.Parent = card
+
+    -- Header strip: light lavender
+    local hdr = Instance.new("Frame")
+    hdr.Size = UDim2.new(1,0,0,18); hdr.BackgroundColor3 = Color3.new(0.88, 0.82, 1.00)
+    hdr.ZIndex = 502; hdr.BorderSizePixel = 0; hdr.Parent = card
+    addCorner(hdr, 12)
+
+    local hg = Instance.new("UIGradient")
+    hg.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.0, Color3.new(0.85, 0.75, 1.00)),
+        ColorSequenceKeypoint.new(0.5, Color3.new(0.75, 0.55, 1.00)),
+        ColorSequenceKeypoint.new(1.0, Color3.new(0.85, 0.75, 1.00)),
+    })
+    hg.Rotation = 90; hg.Parent = hdr
+
+    local hDot = Instance.new("Frame")
+    hDot.Size = UDim2.fromOffset(6,6); hDot.Position = UDim2.new(0,5,0.5,-3)
+    hDot.BackgroundColor3 = Color3.new(0.55, 0.10, 1.00)
+    hDot.ZIndex = 504; hDot.BorderSizePixel = 0; hDot.Parent = hdr; addCorner(hDot, 99)
+
+    local hLbl = Instance.new("TextLabel")
+    hLbl.Size = UDim2.new(1,-14,1,0); hLbl.Position = UDim2.fromOffset(14,0)
+    hLbl.Text = "KTM STATS"; hLbl.TextColor3 = Color3.new(0.25, 0.05, 0.65)
+    hLbl.TextSize = 7; hLbl.Font = Enum.Font.GothamBold
+    hLbl.BackgroundTransparency = 1; hLbl.ZIndex = 504; hLbl.Parent = hdr
+
+    local div = Instance.new("Frame")
+    div.Size = UDim2.new(1,0,0,1); div.Position = UDim2.fromOffset(0,18)
+    div.BorderSizePixel = 0; div.Parent = card
+    Instance.new("UIGradient", div).Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.0, Color3.new(1,1,1)),
+        ColorSequenceKeypoint.new(0.5, Color3.new(0.55, 0.10, 1.00)),
+        ColorSequenceKeypoint.new(1.0, Color3.new(1,1,1)),
+    })
+
+    -- FPS cell: white bg, purple border
+    local fpsCell = Instance.new("Frame")
+    fpsCell.Size = UDim2.fromOffset(36,32); fpsCell.Position = UDim2.new(0,3,0,21)
+    fpsCell.BackgroundColor3 = Color3.new(0.97, 0.95, 1.00)
+    fpsCell.BorderSizePixel = 0; fpsCell.ZIndex = 502; fpsCell.Parent = card
+    addCorner(fpsCell, 8); addStroke(fpsCell, Color3.new(0.65, 0.25, 1.00))
+
+    local fpsValue = Instance.new("TextLabel")
+    fpsValue.Size = UDim2.new(1,0,0,16); fpsValue.Position = UDim2.fromOffset(0,2)
+    fpsValue.Text = "--"; fpsValue.TextColor3 = Color3.new(0.10, 0.65, 0.20)
+    fpsValue.TextSize = 12; fpsValue.Font = Enum.Font.GothamBold
+    fpsValue.BackgroundTransparency = 1; fpsValue.ZIndex = 503; fpsValue.Parent = fpsCell
+
+    local fpsLbl = Instance.new("TextLabel")
+    fpsLbl.Size = UDim2.new(1,0,0,10); fpsLbl.Position = UDim2.fromOffset(0,20)
+    fpsLbl.Text = "FPS"; fpsLbl.TextColor3 = Color3.new(0.40, 0.10, 0.75)
+    fpsLbl.TextSize = 6; fpsLbl.Font = Enum.Font.Gotham
+    fpsLbl.BackgroundTransparency = 1; fpsLbl.ZIndex = 503; fpsLbl.Parent = fpsCell
+
+    local vDiv = Instance.new("Frame")
+    vDiv.Size = UDim2.fromOffset(1,26); vDiv.Position = UDim2.new(0.5,0,0,22)
+    vDiv.BackgroundColor3 = Color3.new(0.75, 0.40, 1.00)
+    vDiv.BorderSizePixel = 0; vDiv.Parent = card
+
+    -- Ping cell: white bg, purple border
+    local pingCell = Instance.new("Frame")
+    pingCell.Size = UDim2.fromOffset(36,32); pingCell.Position = UDim2.new(1,-39,0,21)
+    pingCell.BackgroundColor3 = Color3.new(0.97, 0.95, 1.00)
+    pingCell.BorderSizePixel = 0; pingCell.ZIndex = 502; pingCell.Parent = card
+    addCorner(pingCell, 8); addStroke(pingCell, Color3.new(0.65, 0.25, 1.00))
+
+    local pingValue = Instance.new("TextLabel")
+    pingValue.Size = UDim2.new(1,0,0,16); pingValue.Position = UDim2.fromOffset(0,2)
+    pingValue.Text = "--"; pingValue.TextColor3 = Color3.new(0.10, 0.65, 0.20)
+    pingValue.TextSize = 12; pingValue.Font = Enum.Font.GothamBold
+    pingValue.BackgroundTransparency = 1; pingValue.ZIndex = 503; pingValue.Parent = pingCell
+
+    local pingLbl = Instance.new("TextLabel")
+    pingLbl.Size = UDim2.new(1,0,0,10); pingLbl.Position = UDim2.fromOffset(0,20)
+    pingLbl.Text = "PING"; pingLbl.TextColor3 = Color3.new(0.40, 0.10, 0.75)
+    pingLbl.TextSize = 6; pingLbl.Font = Enum.Font.Gotham
+    pingLbl.BackgroundTransparency = 1; pingLbl.ZIndex = 503; pingLbl.Parent = pingCell
+
+    local dragHint = Instance.new("TextLabel")
+    dragHint.Size = UDim2.fromOffset(80,12); dragHint.Position = UDim2.fromOffset(6,3)
+    dragHint.BackgroundTransparency = 1; dragHint.Text = "✦ drag"
+    dragHint.TextColor3 = Color3.new(0.45, 0.20, 0.75); dragHint.TextSize = 7
+    dragHint.Font = Enum.Font.Gotham; dragHint.ZIndex = 501; dragHint.Parent = hudFrame
+
+    return hudFrame, fpsValue, pingValue, outerGrad
+end
+
+-- ─────────────────────────────────────────────
+--  QUICK PANEL  (draggable container of floating islands + lock button)
+-- ─────────────────────────────────────────────
+
+local function buildSideStrip(parent)
+    local BTN  = 38   -- island size
+    local GAP  = 5    -- gap between islands
+    local COLS = 2
+    local ROWS = 5    -- 4 feature rows + 1 lock row at top
+
+    -- Container: invisible draggable frame that holds all islands
+    local containerW = COLS * BTN + (COLS - 1) * GAP
+    local containerH = ROWS * BTN + (ROWS - 1) * GAP
+    local container = Instance.new("Frame")
+    container.Name             = "QuickPanelContainer"
+    container.Size             = UDim2.fromOffset(containerW, containerH)
+    container.Position         = UDim2.new(1, -(containerW + 8), 0, 8)
+    container.BackgroundTransparency = 1
+    container.BorderSizePixel  = 0
+    container.ZIndex           = 198
+    container.Active           = true
+    container.Parent           = parent
+
+    -- Drag state — driven from individual islands, not the transparent container
+    local locked    = false
+    local dragging  = false
+    local dragStart = nil
+    local startPos  = nil
+
+    -- Global move tracker
+    UserInputService.InputChanged:Connect(function(inp)
+        if dragging and not locked then
+            if inp.UserInputType == Enum.UserInputType.MouseMovement
+            or inp.UserInputType == Enum.UserInputType.Touch then
+                local d = inp.Position - dragStart
+                container.Position = UDim2.new(
+                    startPos.X.Scale, startPos.X.Offset + d.X,
+                    startPos.Y.Scale, startPos.Y.Offset + d.Y)
+            end
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.MouseButton1
+        or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = false
+        end
+    end)
+
+    -- Call this on every island frame so holding any button drags the panel
+    local function attachDrag(frame)
+        frame.InputBegan:Connect(function(inp)
+            if locked then return end
+            if inp.UserInputType == Enum.UserInputType.MouseButton1
+            or inp.UserInputType == Enum.UserInputType.Touch then
+                dragging  = true
+                dragStart = inp.Position
+                startPos  = container.Position
+            end
+        end)
+    end
+
+    local SI = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+    -- Helper: build one floating island at grid col/row (0-indexed)
+    local function makeIsland(col, row, emoji, labelText, cfgKey, onClick)
+        local xOff = col * (BTN + GAP)
+        local yOff = row * (BTN + GAP)
+
+        local island = Instance.new("Frame")
+        island.Name             = "QBtn_" .. labelText
+        island.Size             = UDim2.fromOffset(BTN, BTN)
+        island.Position         = UDim2.fromOffset(xOff, yOff)
+        island.BackgroundColor3 = THEME.white
+        island.BorderSizePixel  = 0
+        island.ZIndex           = 200
+        island.Parent           = container
+        addCorner(island, BUBBLE)
+        local iStroke = addStroke(island, THEME.primary, 1.5)
+
+        local iGrad = Instance.new("UIGradient", island)
+        iGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0.0, Color3.new(1.00, 1.00, 1.00)),
+            ColorSequenceKeypoint.new(0.5, Color3.new(0.96, 0.93, 1.00)),
+            ColorSequenceKeypoint.new(1.0, Color3.new(1.00, 1.00, 1.00)),
+        })
+        iGrad.Rotation = 135
+
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1,0,1,0); btn.BackgroundTransparency = 1
+        btn.Text = ""; btn.ZIndex = 202; btn.Parent = island
+
+        local emojiLbl = Instance.new("TextLabel")
+        emojiLbl.Size = UDim2.new(1,0,0,18); emojiLbl.Position = UDim2.fromOffset(0,3)
+        emojiLbl.Text = emoji; emojiLbl.TextSize = 13; emojiLbl.Font = Enum.Font.GothamBold
+        emojiLbl.BackgroundTransparency = 1; emojiLbl.TextColor3 = THEME.primary
+        emojiLbl.ZIndex = 203; emojiLbl.Parent = island
+
+        local nameLbl = Instance.new("TextLabel")
+        nameLbl.Size = UDim2.new(1,0,0,12); nameLbl.Position = UDim2.fromOffset(0,22)
+        nameLbl.Text = labelText; nameLbl.TextSize = 5; nameLbl.Font = Enum.Font.GothamBold
+        nameLbl.TextWrapped = true; nameLbl.BackgroundTransparency = 1
+        nameLbl.TextColor3 = THEME.text; nameLbl.ZIndex = 203; nameLbl.Parent = island
+
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.fromOffset(5,5); dot.Position = UDim2.new(1,-9,0,2)
+        dot.BackgroundColor3 = Color3.new(0.82,0.78,0.92)
+        dot.ZIndex = 204; dot.BorderSizePixel = 0; dot.Parent = island; addCorner(dot, 99)
+
+        attachDrag(island)
+
+        local function syncIsland()
+            local active = cfg[cfgKey]
+            if active then
+                TweenService:Create(island, SI, {BackgroundColor3 = Color3.new(0.88,0.78,1.00)}):Play()
+                TweenService:Create(iStroke, SI, {Color = THEME.accent, Thickness = 2}):Play()
+                TweenService:Create(dot, SI, {BackgroundColor3 = THEME.primary}):Play()
+            else
+                TweenService:Create(island, SI, {BackgroundColor3 = THEME.white}):Play()
+                TweenService:Create(iStroke, SI, {Color = THEME.primary, Thickness = 1.5}):Play()
+                TweenService:Create(dot, SI, {BackgroundColor3 = Color3.new(0.82,0.78,0.92)}):Play()
+            end
+        end
+        syncIsland()
+
+        btn.MouseEnter:Connect(function()
+            TweenService:Create(island, SI, {BackgroundColor3 = Color3.new(0.93,0.87,1.00)}):Play()
+            TweenService:Create(iStroke, SI, {Color = THEME.accent, Thickness = 2}):Play()
+        end)
+        btn.MouseLeave:Connect(function() syncIsland() end)
+        btn.MouseButton1Down:Connect(function()
+            TweenService:Create(island, TweenInfo.new(0.06), {BackgroundColor3 = Color3.new(0.82,0.72,1.00)}):Play()
+        end)
+        btn.MouseButton1Click:Connect(function()
+            cfg[cfgKey] = not cfg[cfgKey]
+            syncIsland(); saveConfig()
+            if onClick then onClick(cfg[cfgKey]) end
+        end)
+
+        return island
+    end
+
+    -- ── Row 0: LOCK button (col 0) + DRAG hint island (col 1) ──
+    do
+        -- Lock island (col 0, row 0)
+        local xOff = 0
+        local yOff = 0
+        local lockIsland = Instance.new("Frame")
+        lockIsland.Name = "QBtn_Lock"
+        lockIsland.Size = UDim2.fromOffset(BTN, BTN)
+        lockIsland.Position = UDim2.fromOffset(xOff, yOff)
+        lockIsland.BackgroundColor3 = THEME.white
+        lockIsland.BorderSizePixel = 0; lockIsland.ZIndex = 200; lockIsland.Parent = container
+        addCorner(lockIsland, BUBBLE)
+        local lockStroke = addStroke(lockIsland, THEME.primary, 1.5)
+        attachDrag(lockIsland)
+        local lockGrad = Instance.new("UIGradient", lockIsland)
+        lockGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0.0, Color3.new(1,1,1)),
+            ColorSequenceKeypoint.new(0.5, Color3.new(0.96,0.93,1)),
+            ColorSequenceKeypoint.new(1.0, Color3.new(1,1,1)),
+        }); lockGrad.Rotation = 135
+
+        local lockBtn = Instance.new("TextButton")
+        lockBtn.Size = UDim2.new(1,0,1,0); lockBtn.BackgroundTransparency = 1
+        lockBtn.Text = ""; lockBtn.ZIndex = 202; lockBtn.Parent = lockIsland
+
+        local lockEmoji = Instance.new("TextLabel")
+        lockEmoji.Size = UDim2.new(1,0,0,28); lockEmoji.Position = UDim2.fromOffset(0,5)
+        lockEmoji.Text = "🔓"; lockEmoji.TextSize = 20; lockEmoji.Font = Enum.Font.GothamBold
+        lockEmoji.BackgroundTransparency = 1; lockEmoji.TextColor3 = THEME.primary
+        lockEmoji.ZIndex = 203; lockEmoji.Parent = lockIsland
+
+        local lockLbl = Instance.new("TextLabel")
+        lockLbl.Size = UDim2.new(1,0,0,14); lockLbl.Position = UDim2.fromOffset(0,34)
+        lockLbl.Text = "UNLOCK"; lockLbl.TextSize = 6; lockLbl.Font = Enum.Font.GothamBold
+        lockLbl.TextWrapped = true; lockLbl.BackgroundTransparency = 1
+        lockLbl.TextColor3 = THEME.text; lockLbl.ZIndex = 203; lockLbl.Parent = lockIsland
+
+        local lockDot = Instance.new("Frame")
+        lockDot.Size = UDim2.fromOffset(7,7); lockDot.Position = UDim2.new(1,-9,0,2)
+        lockDot.BackgroundColor3 = Color3.new(0.82,0.78,0.92)
+        lockDot.ZIndex = 204; lockDot.BorderSizePixel = 0; lockDot.Parent = lockIsland; addCorner(lockDot, 99)
+
+        local function syncLock()
+            if locked then
+                TweenService:Create(lockIsland, SI, {BackgroundColor3 = Color3.new(0.88,0.78,1.00)}):Play()
+                TweenService:Create(lockStroke, SI, {Color = THEME.accent, Thickness = 2}):Play()
+                TweenService:Create(lockDot,    SI, {BackgroundColor3 = THEME.primary}):Play()
+                lockEmoji.Text = "🔒"; lockLbl.Text = "LOCKED"
+            else
+                TweenService:Create(lockIsland, SI, {BackgroundColor3 = THEME.white}):Play()
+                TweenService:Create(lockStroke, SI, {Color = THEME.primary, Thickness = 1.5}):Play()
+                TweenService:Create(lockDot,    SI, {BackgroundColor3 = Color3.new(0.82,0.78,0.92)}):Play()
+                lockEmoji.Text = "🔓"; lockLbl.Text = "UNLOCK"
+            end
+        end
+        syncLock()
+
+        lockBtn.MouseEnter:Connect(function()
+            TweenService:Create(lockIsland, SI, {BackgroundColor3 = Color3.new(0.93,0.87,1.00)}):Play()
+            TweenService:Create(lockStroke, SI, {Color = THEME.accent, Thickness = 2}):Play()
+        end)
+        lockBtn.MouseLeave:Connect(function() syncLock() end)
+        lockBtn.MouseButton1Down:Connect(function()
+            TweenService:Create(lockIsland, TweenInfo.new(0.06), {BackgroundColor3 = Color3.new(0.82,0.72,1.00)}):Play()
+        end)
+        lockBtn.MouseButton1Click:Connect(function()
+            locked = not locked; syncLock()
+        end)
+
+        -- Drag-hint island (col 1, row 0) — hold to drag
+        local dragIsland = Instance.new("Frame")
+        dragIsland.Name = "QBtn_Drag"
+        dragIsland.Size = UDim2.fromOffset(BTN, BTN)
+        dragIsland.Position = UDim2.fromOffset(BTN + GAP, 0)
+        dragIsland.BackgroundColor3 = THEME.white
+        dragIsland.BorderSizePixel = 0; dragIsland.ZIndex = 200; dragIsland.Parent = container
+        addCorner(dragIsland, BUBBLE)
+        local dragStroke = addStroke(dragIsland, THEME.rowStroke, 1.5)
+        attachDrag(dragIsland)
+        local dragGrad = Instance.new("UIGradient", dragIsland)
+        dragGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0.0, Color3.new(1,1,1)),
+            ColorSequenceKeypoint.new(0.5, Color3.new(0.96,0.93,1)),
+            ColorSequenceKeypoint.new(1.0, Color3.new(1,1,1)),
+        }); dragGrad.Rotation = 135
+
+        local dragEmojiLbl = Instance.new("TextLabel")
+        dragEmojiLbl.Size = UDim2.new(1,0,0,28); dragEmojiLbl.Position = UDim2.fromOffset(0,5)
+        dragEmojiLbl.Text = "✦"; dragEmojiLbl.TextSize = 20; dragEmojiLbl.Font = Enum.Font.GothamBold
+        dragEmojiLbl.BackgroundTransparency = 1; dragEmojiLbl.TextColor3 = THEME.primary
+        dragEmojiLbl.ZIndex = 203; dragEmojiLbl.Parent = dragIsland
+
+        local dragNameLbl = Instance.new("TextLabel")
+        dragNameLbl.Size = UDim2.new(1,0,0,14); dragNameLbl.Position = UDim2.fromOffset(0,34)
+        dragNameLbl.Text = "DRAG"; dragNameLbl.TextSize = 6; dragNameLbl.Font = Enum.Font.GothamBold
+        dragNameLbl.TextWrapped = true; dragNameLbl.BackgroundTransparency = 1
+        dragNameLbl.TextColor3 = THEME.text; dragNameLbl.ZIndex = 203; dragNameLbl.Parent = dragIsland
+
+        -- Drag handle — clicking this island starts drag
+        local dragHandle = Instance.new("TextButton")
+        dragHandle.Size = UDim2.new(1,0,1,0); dragHandle.BackgroundTransparency = 1
+        dragHandle.Text = ""; dragHandle.ZIndex = 202; dragHandle.Parent = dragIsland
+
+        dragHandle.InputBegan:Connect(function(inp)
+            if locked then return end
+            if inp.UserInputType == Enum.UserInputType.MouseButton1
+            or inp.UserInputType == Enum.UserInputType.Touch then
+                dragging = true; dragStart = inp.Position; startPos = container.Position
+                TweenService:Create(dragIsland, SI, {BackgroundColor3 = Color3.new(0.88,0.78,1.00)}):Play()
+                TweenService:Create(dragStroke, SI, {Color = THEME.primary, Thickness = 2}):Play()
+            end
+        end)
+        dragHandle.InputEnded:Connect(function(inp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1
+            or inp.UserInputType == Enum.UserInputType.Touch then
+                dragging = false
+                TweenService:Create(dragIsland, SI, {BackgroundColor3 = THEME.white}):Play()
+                TweenService:Create(dragStroke, SI, {Color = THEME.rowStroke, Thickness = 1.5}):Play()
+            end
+        end)
+        dragHandle.MouseEnter:Connect(function()
+            if locked then return end
+            TweenService:Create(dragIsland, SI, {BackgroundColor3 = Color3.new(0.93,0.87,1.00)}):Play()
+            TweenService:Create(dragStroke,  SI, {Color = THEME.accent, Thickness = 2}):Play()
+        end)
+        dragHandle.MouseLeave:Connect(function()
+            if not dragging then
+                TweenService:Create(dragIsland, SI, {BackgroundColor3 = THEME.white}):Play()
+                TweenService:Create(dragStroke,  SI, {Color = THEME.rowStroke, Thickness = 1.5}):Play()
+            end
+        end)
+    end
+
+    -- ── Rows 1–4: feature buttons ──
+    -- Row 1
+    makeIsland(0, 1, "⬅️", "AUTO L",   "AutoPlayLeft",  function(on)
+        aplOn = on
+        if on then aprOn=false; cfg.AutoPlayRight=false; stopAutoPlayRight(); startAutoPlayLeft()
+        else stopAutoPlayLeft() end
+    end)
+    makeIsland(1, 1, "➡️", "AUTO R",   "AutoPlayRight", function(on)
+        aprOn = on
+        if on then aplOn=false; cfg.AutoPlayLeft=false; stopAutoPlayLeft(); startAutoPlayRight()
+        else stopAutoPlayRight() end
+    end)
+    -- Row 2
+    makeIsland(0, 2, "🦇", "AIMBOT",   "BatAimbot",     function(_) end)
+    makeIsland(1, 2, "🪂", "FLOAT",    "Float",          function(on)
+        if on then startFloat() else stopFloat() end
+    end)
+    -- Row 3
+    makeIsland(0, 3, "📍", "TP LEFT",  "AutoTpLeft",    function(on)
+        cfg.AutoTpLeft = on; if on then cfg.AutoTpRight = false end
+    end)
+    makeIsland(1, 3, "📌", "TP RIGHT", "AutoTpRight",   function(on)
+        cfg.AutoTpRight = on; if on then cfg.AutoTpLeft = false end
+    end)
+
+    -- Row 4: Carry + Taunt
+    do
+        local xOff = 0
+        local yOff = 4 * (BTN + GAP)
+        local island = Instance.new("Frame")
+        island.Name = "QBtn_Carry"
+        island.Size = UDim2.fromOffset(BTN, BTN); island.Position = UDim2.fromOffset(xOff, yOff)
+        island.BackgroundColor3 = THEME.white; island.BorderSizePixel = 0
+        island.ZIndex = 200; island.Parent = container; addCorner(island, BUBBLE)
+        local iStroke = addStroke(island, THEME.primary, 1.5)
+        attachDrag(island)
+        local iGrad = Instance.new("UIGradient", island)
+        iGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0.0, Color3.new(1,1,1)),
+            ColorSequenceKeypoint.new(0.5, Color3.new(0.96,0.93,1)),
+            ColorSequenceKeypoint.new(1.0, Color3.new(1,1,1)),
+        }); iGrad.Rotation = 135
+
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1,0,1,0); btn.BackgroundTransparency = 1; btn.Text = ""
+        btn.ZIndex = 202; btn.Parent = island
+
+        local emojiLbl = Instance.new("TextLabel")
+        emojiLbl.Size = UDim2.new(1,0,0,18); emojiLbl.Position = UDim2.fromOffset(0,3)
+        emojiLbl.Text = "🐾"; emojiLbl.TextSize = 13; emojiLbl.Font = Enum.Font.GothamBold
+        emojiLbl.BackgroundTransparency = 1; emojiLbl.TextColor3 = THEME.primary
+        emojiLbl.ZIndex = 203; emojiLbl.Parent = island
+
+        local nameLbl = Instance.new("TextLabel")
+        nameLbl.Size = UDim2.new(1,0,0,12); nameLbl.Position = UDim2.fromOffset(0,22)
+        nameLbl.Text = "CARRY"; nameLbl.TextSize = 5; nameLbl.Font = Enum.Font.GothamBold
+        nameLbl.TextWrapped = true; nameLbl.BackgroundTransparency = 1
+        nameLbl.TextColor3 = THEME.text; nameLbl.ZIndex = 203; nameLbl.Parent = island
+
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.fromOffset(5,5); dot.Position = UDim2.new(1,-9,0,2)
+        dot.BackgroundColor3 = Color3.new(0.82,0.78,0.92)
+        dot.ZIndex = 204; dot.BorderSizePixel = 0; dot.Parent = island; addCorner(dot, 99)
+
+        local SI2 = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        local function syncCarry()
+            if isCarrying then
+                TweenService:Create(island, SI2, {BackgroundColor3 = Color3.new(0.88,0.78,1.00)}):Play()
+                TweenService:Create(iStroke,SI2, {Color = THEME.accent, Thickness = 2}):Play()
+                TweenService:Create(dot,    SI2, {BackgroundColor3 = THEME.primary}):Play()
+            else
+                TweenService:Create(island, SI2, {BackgroundColor3 = THEME.white}):Play()
+                TweenService:Create(iStroke,SI2, {Color = THEME.primary, Thickness = 1.5}):Play()
+                TweenService:Create(dot,    SI2, {BackgroundColor3 = Color3.new(0.82,0.78,0.92)}):Play()
+            end
+        end
+        syncCarry()
+        btn.MouseEnter:Connect(function()
+            TweenService:Create(island, SI2, {BackgroundColor3 = Color3.new(0.93,0.87,1.00)}):Play()
+            TweenService:Create(iStroke,SI2, {Color = THEME.accent, Thickness = 2}):Play()
+        end)
+        btn.MouseLeave:Connect(function() syncCarry() end)
+        btn.MouseButton1Down:Connect(function()
+            TweenService:Create(island, TweenInfo.new(0.06), {BackgroundColor3 = Color3.new(0.82,0.72,1.00)}):Play()
+        end)
+        btn.MouseButton1Click:Connect(function()
+            isCarrying = not isCarrying; syncCarry()
+            if _G.KTM_refreshCarryBtn then _G.KTM_refreshCarryBtn() end
+        end)
+        _G.KTM_syncCarryQuick = syncCarry
+    end
+
+    -- Taunt island (col 1, row 4)
+    do
+        local xOff = BTN + GAP
+        local yOff = 4 * (BTN + GAP)
+        local island = Instance.new("Frame")
+        island.Name = "QBtn_Taunt"
+        island.Size = UDim2.fromOffset(BTN, BTN); island.Position = UDim2.fromOffset(xOff, yOff)
+        island.BackgroundColor3 = THEME.white; island.BorderSizePixel = 0
+        island.ZIndex = 200; island.Parent = container; addCorner(island, BUBBLE)
+        local iStroke = addStroke(island, THEME.primary, 1.5)
+        attachDrag(island)
+        local iGrad = Instance.new("UIGradient", island)
+        iGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0.0, Color3.new(1,1,1)),
+            ColorSequenceKeypoint.new(0.5, Color3.new(0.96,0.93,1)),
+            ColorSequenceKeypoint.new(1.0, Color3.new(1,1,1)),
+        }); iGrad.Rotation = 135
+
+        local btn = Instance.new("TextButton")
+        btn.Size = UDim2.new(1,0,1,0); btn.BackgroundTransparency = 1; btn.Text = ""
+        btn.ZIndex = 202; btn.Parent = island
+
+        local emojiLbl = Instance.new("TextLabel")
+        emojiLbl.Size = UDim2.new(1,0,0,18); emojiLbl.Position = UDim2.fromOffset(0,3)
+        emojiLbl.Text = "📢"; emojiLbl.TextSize = 13; emojiLbl.Font = Enum.Font.GothamBold
+        emojiLbl.BackgroundTransparency = 1; emojiLbl.TextColor3 = THEME.primary
+        emojiLbl.ZIndex = 203; emojiLbl.Parent = island
+
+        local nameLbl = Instance.new("TextLabel")
+        nameLbl.Size = UDim2.new(1,0,0,12); nameLbl.Position = UDim2.fromOffset(0,22)
+        nameLbl.Text = "TAUNT"; nameLbl.TextSize = 5; nameLbl.Font = Enum.Font.GothamBold
+        nameLbl.TextWrapped = true; nameLbl.BackgroundTransparency = 1
+        nameLbl.TextColor3 = THEME.text; nameLbl.ZIndex = 203; nameLbl.Parent = island
+
+        local dot = Instance.new("Frame")
+        dot.Size = UDim2.fromOffset(5,5); dot.Position = UDim2.new(1,-9,0,2)
+        dot.BackgroundColor3 = Color3.new(0.82,0.78,0.92)
+        dot.ZIndex = 204; dot.BorderSizePixel = 0; dot.Parent = island; addCorner(dot, 99)
+
+        local SI3 = TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        btn.MouseEnter:Connect(function()
+            TweenService:Create(island, SI3, {BackgroundColor3 = Color3.new(0.93,0.87,1.00)}):Play()
+            TweenService:Create(iStroke,SI3, {Color = THEME.accent, Thickness = 2}):Play()
+        end)
+        btn.MouseLeave:Connect(function()
+            TweenService:Create(island, SI3, {BackgroundColor3 = tauntActive and Color3.new(0.88,0.78,1.00) or THEME.white}):Play()
+            TweenService:Create(iStroke,SI3, {Color = THEME.primary, Thickness = 1.5}):Play()
+        end)
+        btn.MouseButton1Down:Connect(function()
+            TweenService:Create(island, TweenInfo.new(0.06), {BackgroundColor3 = Color3.new(0.82,0.72,1.00)}):Play()
+        end)
+        btn.MouseButton1Click:Connect(function()
+            tauntActive = not tauntActive
+            TweenService:Create(dot,    SI3, {BackgroundColor3 = tauntActive and THEME.primary or Color3.new(0.82,0.78,0.92)}):Play()
+            TweenService:Create(island, SI3, {BackgroundColor3 = tauntActive and Color3.new(0.88,0.78,1.00) or THEME.white}):Play()
+            if tauntActive then startTaunt() else stopTaunt() end
+        end)
+    end
+end
+-- ─────────────────────────────────────────────
+--  OVERHEAD SPEED LABEL
+-- ─────────────────────────────────────────────
+
+local function buildOverheadSpeed(character)
+    local head = character:WaitForChild("Head")
+    local billboard = Instance.new("BillboardGui")
+    billboard.Name = "KTM_OverheadSpeed"; billboard.Size = UDim2.fromOffset(110, 20)
+    billboard.StudsOffset = Vector3.new(0, 2.4, 0); billboard.AlwaysOnTop = true
+    billboard.Adornee = head; billboard.ResetOnSpawn = false
+    billboard.LightInfluence = 0; billboard.Parent = head
+
+    local speedLabel = Instance.new("TextLabel")
+    speedLabel.Name = "SpeedValue"; speedLabel.Size = UDim2.new(1,0,1,0)
+    speedLabel.BackgroundTransparency = 1; speedLabel.Text = "⚡ speed: 0"
+    speedLabel.TextColor3 = Color3.new(0.745098, 0.392157, 1)
+    speedLabel.TextStrokeColor3 = THEME.black; speedLabel.TextStrokeTransparency = 0.2
+    speedLabel.TextSize = 9; speedLabel.Font = Enum.Font.GothamBold; speedLabel.Parent = billboard
+    return speedLabel
+end
+
+-- ─────────────────────────────────────────────
+--  MAIN GUI
+-- ─────────────────────────────────────────────
+
+local PANEL_W  = 390
+local PANEL_H  = 626   -- header58 + sizeBar34 + div6 + content482 + footer28 + gaps18
+local COL_W    = 176   -- each column width
+local COL_GAP  = 6     -- gap between columns
+local PAD      = 8     -- panel edge padding
+local LEFT_X   = PAD
+local RIGHT_X  = PAD + COL_W + COL_GAP
+local ROW_GAP  = 7     -- gap between rows
+
+local function buildMainGui()
+    local screenGui = Instance.new("ScreenGui")
+    screenGui.Name = "KTM_Duels"; screenGui.ResetOnSpawn = false
+    screenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling; screenGui.Parent = CoreGui
+
+    -- uiScale is added to panel after panel is created
+
+    -- Toggle button
+    local toggleBtn = Instance.new("TextButton")
+    toggleBtn.Size = UDim2.fromOffset(52,52); toggleBtn.Position = UDim2.new(0,10,0.5,-26)
+    toggleBtn.BackgroundColor3 = Color3.new(0.20,0.03,0.55); toggleBtn.Text = "⚔️"; toggleBtn.TextSize = 20
+    toggleBtn.Font = Enum.Font.GothamBold; toggleBtn.ZIndex = 1000; toggleBtn.Parent = screenGui
+    addCorner(toggleBtn, BUBBLE)
+
+    -- Animated stroke — sharp purple/white comet sweep
+    local toggleStroke = Instance.new("UIStroke", toggleBtn)
+    toggleStroke.Thickness = 2.5
+    toggleStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+    local toggleStrokeGrad = Instance.new("UIGradient", toggleStroke)
+    toggleStrokeGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(0.18, Color3.new(0.55, 0.08, 1.00)),  -- vivid purple
+        ColorSequenceKeypoint.new(0.36, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(0.54, Color3.new(0.40, 0.04, 0.90)),  -- deep purple
+        ColorSequenceKeypoint.new(0.72, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(0.90, Color3.new(0.65, 0.10, 1.00)),  -- purple
+        ColorSequenceKeypoint.new(1.00, Color3.new(1.00, 1.00, 1.00)),  -- white
+    })
+    toggleStrokeGrad.Rotation = 0
+
+    -- Background gradient — sharp purple/white alternating sweep
+    local toggleBgGrad = Instance.new("UIGradient", toggleBtn)
+    toggleBgGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(0.20, Color3.new(0.55, 0.08, 1.00)),  -- vivid purple
+        ColorSequenceKeypoint.new(0.40, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(0.60, Color3.new(0.40, 0.04, 0.90)),  -- deep purple
+        ColorSequenceKeypoint.new(0.80, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(1.00, Color3.new(0.65, 0.10, 1.00)),  -- purple
+    })
+    toggleBgGrad.Rotation = 0
+
+    local toggleGlow = Instance.new("ImageLabel")
+    toggleGlow.Size = UDim2.new(2.4,0,2.4,0); toggleGlow.Position = UDim2.new(-0.7,0,-0.7,0)
+    toggleGlow.BackgroundTransparency = 1; toggleGlow.Image = "rbxassetid://4965945816"
+    toggleGlow.ImageColor3 = THEME.primary; toggleGlow.ImageTransparency = 0.55
+    toggleGlow.ZIndex = -1; toggleGlow.Parent = toggleBtn
+
+    -- Main panel
+    local panel = Instance.new("Frame")
+    panel.Size = UDim2.fromOffset(PANEL_W, PANEL_H)
+    panel.Position = UDim2.new(0.5, -PANEL_W/2, 0, 20)
+    panel.BackgroundColor3 = THEME.bg; panel.BorderSizePixel = 0
+    panel.Active = true; panel.Draggable = true
+    panel.ClipsDescendants = true; panel.Visible = true; panel.Parent = screenGui
+    addCorner(panel, 18)
+
+    local panelBg = Instance.new("ImageLabel")
+    panelBg.Size = UDim2.new(1,40,1,40); panelBg.Position = UDim2.fromOffset(-20,-20)
+    panelBg.BackgroundTransparency = 1; panelBg.Image = "rbxassetid://297694300"
+    panelBg.ImageColor3 = THEME.black; panelBg.ImageTransparency = 0.4
+    panelBg.ScaleType = Enum.ScaleType.Slice; panelBg.SliceCenter = Rect.new(95,95,905,905)
+    panelBg.Parent = panel
+
+    -- Nebula blob layers for white/purple glow depth
+    local function addNebula(col, xScale, yScale, sz, transp)
+        local blob = Instance.new("Frame")
+        blob.Size = UDim2.fromOffset(sz, sz)
+        blob.Position = UDim2.new(xScale, 0, yScale, 0)
+        blob.BackgroundColor3 = col
+        blob.BackgroundTransparency = transp
+        blob.BorderSizePixel = 0
+        blob.ZIndex = 1
+        blob.Parent = panel
+        addCorner(blob, 99)
+    end
+    addNebula(Color3.new(0.75, 0.50, 1.00), 0.05, 0.10, 180, 0.88)  -- soft purple top-left
+    addNebula(Color3.new(0.55, 0.20, 1.00), 0.55, 0.05, 150, 0.90)  -- vivid purple top-right
+    addNebula(Color3.new(0.80, 0.40, 1.00), 0.70, 0.55, 130, 0.91)  -- magenta-purple mid-right
+    addNebula(Color3.new(0.60, 0.30, 1.00), 0.10, 0.70, 160, 0.89)  -- purple bottom-left
+    addNebula(Color3.new(0.70, 0.25, 1.00), 0.40, 0.85, 120, 0.92)  -- deep purple bottom
+
+    -- UIScale on panel only — does NOT affect toggle button or side strip
+    uiScale = Instance.new("UIScale", panel)
+    uiScale.Scale = math.clamp((cfg.GUISize or 100) / 100, 0.10, 2.0)
+
+    local borderGradient = buildBorderGradient(panel)
+    local particleDots   = buildParticles(borderGradient.Parent)
+
+    -- Header bar (58px) with galaxy gradient
+    local headerBar = Instance.new("Frame")
+    headerBar.Size = UDim2.new(1,0,0,58); headerBar.BackgroundColor3 = THEME.header
+    headerBar.ZIndex = 5; headerBar.BorderSizePixel = 0; headerBar.Parent = panel
+    addCorner(headerBar, 18)
+    -- White & purple glow gradient on header
+    local headerGrad = Instance.new("UIGradient", headerBar)
+    headerGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(0.95, 0.92, 1.00)),
+        ColorSequenceKeypoint.new(0.35, Color3.new(0.88, 0.82, 1.00)),
+        ColorSequenceKeypoint.new(0.65, Color3.new(0.90, 0.86, 1.00)),
+        ColorSequenceKeypoint.new(1.00, Color3.new(0.94, 0.92, 1.00)),
+    })
+    headerGrad.Rotation = 0
+
+    -- fill the bottom half of header corners so they look square at bottom
+    local headerFill = Instance.new("Frame")
+    headerFill.Size = UDim2.new(1,0,0,20); headerFill.Position = UDim2.fromOffset(0,38)
+    headerFill.BackgroundColor3 = THEME.header; headerFill.BorderSizePixel = 0
+    headerFill.ZIndex = 4; headerFill.Parent = panel
+    local hfGrad = Instance.new("UIGradient", headerFill)
+    hfGrad.Color = headerGrad.Color; hfGrad.Rotation = 0
+
+    -- Galaxy star layer inside header (clips to header bounds)
+    local headerStarBg = Instance.new("Frame")
+    headerStarBg.Size = UDim2.new(1,0,1,0)
+    headerStarBg.BackgroundTransparency = 1
+    headerStarBg.ClipsDescendants = true
+    headerStarBg.ZIndex = 5
+    headerStarBg.BorderSizePixel = 0
+    headerStarBg.Parent = headerBar
+
+    -- Build header stars: small, fast, dense
+    local headerStars = {}
+    local hrng = Random.new(42)
+    for i = 1, 40 do
+        local sz = hrng:NextInteger(2, 6)
+        local sf = Instance.new("Frame")
+        sf.Size             = UDim2.fromOffset(sz, sz)
+        sf.Position         = UDim2.new(hrng:NextNumber(), 0, hrng:NextNumber(), 0)
+        sf.BackgroundColor3 = STAR_COLORS[hrng:NextInteger(1, #STAR_COLORS)]
+        sf.BackgroundTransparency = hrng:NextNumber(0.0, 0.40)
+        sf.ZIndex           = 6
+        sf.BorderSizePixel  = 0
+        sf.Parent           = headerStarBg
+        addCorner(sf, 99)
+        table.insert(headerStars, {
+            frame  = sf,
+            x      = hrng:NextNumber(),
+            y      = hrng:NextNumber(),
+            speedY = hrng:NextNumber(0.30, 0.65),  -- very fast falling
+            speedX = hrng:NextNumber(-0.006, 0.006),
+            phase  = hrng:NextNumber(0, math.pi * 2),
+            baseT  = hrng:NextNumber(0.0, 0.40),
+        })
+    end
+
+    -- Icon badge (bubbly)
+    local iconBadge = Instance.new("TextLabel")
+    iconBadge.Size = UDim2.fromOffset(40,40); iconBadge.Position = UDim2.fromOffset(10,9)
+    iconBadge.BackgroundColor3 = Color3.new(0.92, 0.88, 1.00); iconBadge.Text = "⚔️"; iconBadge.TextSize = 20
+    iconBadge.Font = Enum.Font.GothamBold; iconBadge.ZIndex = 6; iconBadge.Parent = panel
+    addCorner(iconBadge, BUBBLE)
+    -- Galaxy shimmer on badge
+    local badgeGrad = Instance.new("UIGradient", iconBadge)
+    badgeGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.0, Color3.new(0.50, 0.10, 1.00)),
+        ColorSequenceKeypoint.new(0.5, Color3.new(0.20, 0.50, 1.00)),
+        ColorSequenceKeypoint.new(1.0, Color3.new(0.80, 0.20, 1.00)),
+    })
+    badgeGrad.Rotation = 45
+
+    local titleLabel = Instance.new("TextLabel")
+    titleLabel.Size = UDim2.fromOffset(220,24); titleLabel.Position = UDim2.fromOffset(56,8)
+    titleLabel.BackgroundTransparency = 1; titleLabel.Text = "⚔️ KTM Duels"
+    titleLabel.TextColor3 = Color3.new(1, 1, 1); titleLabel.TextSize = 16
+    titleLabel.Font = Enum.Font.GothamBold; titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+    titleLabel.TextStrokeColor3 = Color3.new(0.45, 0.05, 0.90)
+    titleLabel.TextStrokeTransparency = 0.3
+    titleLabel.ZIndex = 6; titleLabel.Parent = panel
+    -- Sharp purple ↔ white sweep — high contrast so it pops
+    local titleGrad = Instance.new("UIGradient", titleLabel)
+    titleGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(0.18, Color3.new(0.60, 0.10, 1.00)),  -- vivid purple
+        ColorSequenceKeypoint.new(0.36, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(0.54, Color3.new(0.45, 0.05, 0.95)),  -- deep purple
+        ColorSequenceKeypoint.new(0.72, Color3.new(1.00, 1.00, 1.00)),  -- white
+        ColorSequenceKeypoint.new(0.90, Color3.new(0.70, 0.20, 1.00)),  -- purple
+        ColorSequenceKeypoint.new(1.00, Color3.new(1.00, 1.00, 1.00)),  -- white
+    })
+    titleGrad.Rotation = 0
+
+    local authorLabel = Instance.new("TextLabel")
+    authorLabel.Size = UDim2.fromOffset(200,14); authorLabel.Position = UDim2.fromOffset(56,34)
+    authorLabel.BackgroundTransparency = 1; authorLabel.Text = "by Ktm88rb  •  v4.0"
+    authorLabel.TextColor3 = Color3.new(0.40, 0.15, 0.70); authorLabel.TextSize = 8; authorLabel.Font = Enum.Font.Gotham
+    authorLabel.TextXAlignment = Enum.TextXAlignment.Left; authorLabel.ZIndex = 6; authorLabel.Parent = panel
+
+    -- Discord link label (top-right of header) with animated galaxy outline
+    local discordFrame = Instance.new("Frame")
+    discordFrame.Size = UDim2.fromOffset(170, 22)
+    discordFrame.Position = UDim2.new(1, -178, 0, 18)
+    discordFrame.BackgroundColor3 = Color3.new(0.92, 0.88, 1.00)
+    discordFrame.BorderSizePixel = 0; discordFrame.ZIndex = 6; discordFrame.Parent = panel
+    addCorner(discordFrame, 8)
+
+    -- Animated galaxy outline on discord frame
+    local discordStroke = Instance.new("UIStroke", discordFrame)
+    discordStroke.Thickness = 1.5
+    discordStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+
+    local discordStrokeGrad = Instance.new("UIGradient", discordStroke)
+    discordStrokeGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(0.55, 0.10, 1.00)),
+        ColorSequenceKeypoint.new(0.25, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.50, Color3.new(0.70, 0.30, 1.00)),
+        ColorSequenceKeypoint.new(0.75, Color3.new(0.90, 0.90, 1.00)),
+        ColorSequenceKeypoint.new(1.00, Color3.new(0.55, 0.10, 1.00)),
+    })
+    discordStrokeGrad.Rotation = 0
+
+    local discordLabel = Instance.new("TextLabel")
+    discordLabel.Size = UDim2.new(1,0,1,0)
+    discordLabel.BackgroundTransparency = 1
+    discordLabel.Text = "discord.gg/4yM8XuFzvS"
+    discordLabel.TextColor3 = Color3.new(0.35, 0.05, 0.80)
+    discordLabel.TextSize = 8; discordLabel.Font = Enum.Font.GothamBold
+    discordLabel.TextXAlignment = Enum.TextXAlignment.Center
+    discordLabel.ZIndex = 7; discordLabel.Parent = discordFrame
+
+    local headerDiv = Instance.new("Frame")
+    headerDiv.Size = UDim2.new(1,0,0,1); headerDiv.Position = UDim2.fromOffset(0,58)
+    headerDiv.BackgroundTransparency = 0.6; headerDiv.ZIndex = 60
+    headerDiv.BorderSizePixel = 0; headerDiv.Parent = panel
+    -- Galaxy divider gradient
+    local divGrad = Instance.new("UIGradient", headerDiv)
+    divGrad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(0,0,0)),
+        ColorSequenceKeypoint.new(0.30, Color3.new(0.50,0.10,1.00)),
+        ColorSequenceKeypoint.new(0.70, Color3.new(0.20,0.50,1.00)),
+        ColorSequenceKeypoint.new(1.00, Color3.new(0,0,0)),
+    })
+
+    -- ── UI Size stepper bar (< value > buttons, y=64 below header) ──
+    local sizeBar = Instance.new("Frame")
+    sizeBar.Size             = UDim2.new(1, -16, 0, 34)
+    sizeBar.Position         = UDim2.fromOffset(8, 64)
+    sizeBar.BackgroundColor3 = THEME.header
+    sizeBar.BorderSizePixel  = 0
+    sizeBar.ZIndex           = 5
+    sizeBar.Parent           = panel
+    addCorner(sizeBar, BUBBLE)
+    addStroke(sizeBar, THEME.rowStroke, 1)
+
+    -- 🔎 icon
+    local sizeIcon = Instance.new("TextLabel")
+    sizeIcon.Size                = UDim2.fromOffset(28, 34)
+    sizeIcon.Position            = UDim2.fromOffset(8, 0)
+    sizeIcon.Text                = "🔎"
+    sizeIcon.TextSize            = 14
+    sizeIcon.BackgroundTransparency = 1
+    sizeIcon.Font                = Enum.Font.GothamBold
+    sizeIcon.TextColor3          = THEME.white
+    sizeIcon.ZIndex              = 6
+    sizeIcon.Parent              = sizeBar
+
+    -- "UI SIZE" label
+    local sizeLbl = Instance.new("TextLabel")
+    sizeLbl.Size                = UDim2.fromOffset(60, 34)
+    sizeLbl.Position            = UDim2.fromOffset(36, 0)
+    sizeLbl.Text                = "UI SIZE"
+    sizeLbl.TextSize            = 9
+    sizeLbl.Font                = Enum.Font.GothamBold
+    sizeLbl.BackgroundTransparency = 1
+    sizeLbl.TextColor3          = THEME.text
+    sizeLbl.TextXAlignment      = Enum.TextXAlignment.Left
+    sizeLbl.ZIndex              = 6
+    sizeLbl.Parent              = sizeBar
+
+    -- Current value display (centred between the two buttons)
+    local sizeValLbl = Instance.new("TextLabel")
+    sizeValLbl.Size             = UDim2.fromOffset(58, 34)
+    sizeValLbl.AnchorPoint      = Vector2.new(0.5, 0)
+    sizeValLbl.Position         = UDim2.new(0.5, 0, 0, 0)
+    sizeValLbl.Text             = tostring(cfg.GUISize or 100) .. "%"
+    sizeValLbl.TextSize         = 11
+    sizeValLbl.Font             = Enum.Font.GothamBold
+    sizeValLbl.BackgroundTransparency = 1
+    sizeValLbl.TextColor3       = THEME.primary
+    sizeValLbl.TextXAlignment   = Enum.TextXAlignment.Center
+    sizeValLbl.ZIndex           = 6
+    sizeValLbl.Parent           = sizeBar
+
+    -- < decrement button
+    local btnDec = Instance.new("TextButton")
+    btnDec.Size             = UDim2.fromOffset(28, 24)
+    btnDec.AnchorPoint      = Vector2.new(0, 0.5)
+    btnDec.Position         = UDim2.new(0.5, -44, 0.5, 0)
+    btnDec.BackgroundColor3 = THEME.primary
+    btnDec.Text             = "<"
+    btnDec.TextColor3       = THEME.white
+    btnDec.TextSize         = 13
+    btnDec.Font             = Enum.Font.GothamBold
+    btnDec.AutoButtonColor  = false
+    btnDec.BorderSizePixel  = 0
+    btnDec.ZIndex           = 7
+    btnDec.Parent           = sizeBar
+    addCorner(btnDec, 8)
+    addStroke(btnDec, THEME.primary, 1)
+
+    -- > increment button
+    local btnInc = Instance.new("TextButton")
+    btnInc.Size             = UDim2.fromOffset(28, 24)
+    btnInc.AnchorPoint      = Vector2.new(1, 0.5)
+    btnInc.Position         = UDim2.new(0.5, 44, 0.5, 0)
+    btnInc.BackgroundColor3 = THEME.primary
+    btnInc.Text             = ">"
+    btnInc.TextColor3       = THEME.white
+    btnInc.TextSize         = 13
+    btnInc.Font             = Enum.Font.GothamBold
+    btnInc.AutoButtonColor  = false
+    btnInc.BorderSizePixel  = 0
+    btnInc.ZIndex           = 7
+    btnInc.Parent           = sizeBar
+    addCorner(btnInc, 8)
+    addStroke(btnInc, THEME.primary, 1)
+
+    -- Step logic: each press moves by 10%
+    local SIZE_STEP = 10
+    local SIZE_MIN  = 10
+    local SIZE_MAX  = 200
+
+    local function updateSizeDisplay()
+        sizeValLbl.Text = tostring(cfg.GUISize) .. "%"
+        applyUISize()
+        saveConfig()
+    end
+
+    btnDec.MouseButton1Click:Connect(function()
+        cfg.GUISize = math.max(SIZE_MIN, (cfg.GUISize or 100) - SIZE_STEP)
+        updateSizeDisplay()
+        -- visual flash
+        TweenService:Create(btnDec, TweenInfo.new(0.08), {BackgroundColor3 = THEME.accent}):Play()
+        task.delay(0.12, function()
+            TweenService:Create(btnDec, TweenInfo.new(0.12), {BackgroundColor3 = THEME.primary}):Play()
+        end)
+    end)
+
+    btnInc.MouseButton1Click:Connect(function()
+        cfg.GUISize = math.min(SIZE_MAX, (cfg.GUISize or 100) + SIZE_STEP)
+        updateSizeDisplay()
+        -- visual flash
+        TweenService:Create(btnInc, TweenInfo.new(0.08), {BackgroundColor3 = THEME.accent}):Play()
+        task.delay(0.12, function()
+            TweenService:Create(btnInc, TweenInfo.new(0.12), {BackgroundColor3 = THEME.primary}):Play()
+        end)
+    end)
+
+    -- Second divider under slider bar
+    local div2 = Instance.new("Frame")
+    div2.Size = UDim2.new(1,0,0,1); div2.Position = UDim2.fromOffset(0,103)
+    div2.BackgroundTransparency = 0.8; div2.ZIndex = 60
+    div2.BorderSizePixel = 0; div2.Parent = panel
+
+    -- ── Two-column content area ──
+    local CONTENT_Y = 108
+    -- SCROLL_H: panel height minus header(58) + sizeBar(34) + dividers(11) + footer(28) + bottom gap(8)
+    local SCROLL_H  = PANEL_H - CONTENT_Y - 36
+
+    local function makeSF(xPos)
+        local sf = Instance.new("ScrollingFrame")
+        sf.Size                 = UDim2.new(0, COL_W, 0, SCROLL_H)
+        sf.Position             = UDim2.new(0, xPos, 0, CONTENT_Y)
+        sf.BackgroundTransparency = 1
+        sf.ScrollBarThickness   = 3
+        sf.ScrollBarImageColor3 = THEME.primary
+        sf.BorderSizePixel      = 0
+        sf.AutomaticCanvasSize  = Enum.AutomaticSize.Y
+        sf.CanvasSize           = UDim2.new(0,0,0,0)
+        sf.ScrollingEnabled     = true
+        sf.Parent               = panel
+
+        local layout = Instance.new("UIListLayout", sf)
+        layout.Padding       = UDim.new(0, ROW_GAP)
+        layout.SortOrder     = Enum.SortOrder.LayoutOrder
+        layout.FillDirection = Enum.FillDirection.Vertical
+
+        local pad = Instance.new("UIPadding", sf)
+        pad.PaddingTop    = UDim.new(0, 4)
+        pad.PaddingBottom = UDim.new(0, 8)
+
+        return sf
+    end
+
+    local leftSF  = makeSF(LEFT_X)
+    local rightSF = makeSF(RIGHT_X)
+
+    -- Sync scroll
+    leftSF:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+        rightSF.CanvasPosition = Vector2.new(0, leftSF.CanvasPosition.Y)
+    end)
+    rightSF:GetPropertyChangedSignal("CanvasPosition"):Connect(function()
+        leftSF.CanvasPosition = Vector2.new(0, rightSF.CanvasPosition.Y)
+    end)
+
+    local function cs(cfgKey, val)
+        return { enabled = cfg[cfgKey] == true, value = val, cfgKey = cfgKey }
+    end
+
+    -- ════════ LEFT COLUMN ════════
+
+    -- Speed row with expandable input sub-panel
+    do
+        local speedOpen = false
+
+        -- Main speed toggle row
+        local speedRow = Instance.new("Frame")
+        speedRow.Size             = UDim2.new(1, 0, 0, 46)
+        speedRow.BackgroundColor3 = THEME.row
+        speedRow.BorderSizePixel  = 0
+        speedRow.Parent           = leftSF
+        addCorner(speedRow, BUBBLE)
+        local speedStroke = addStroke(speedRow, THEME.rowStroke, 1)
+
+        local speedIcon = Instance.new("TextLabel")
+        speedIcon.Size = UDim2.fromOffset(28,28); speedIcon.Position = UDim2.fromOffset(10,9)
+        speedIcon.Text = "⚡"; speedIcon.TextSize = 17; speedIcon.BackgroundTransparency = 1
+        speedIcon.Font = Enum.Font.GothamBold; speedIcon.TextColor3 = THEME.white; speedIcon.Parent = speedRow
+
+        local speedLbl = Instance.new("TextLabel")
+        speedLbl.Position = UDim2.fromOffset(42,0); speedLbl.Size = UDim2.new(1,-100,1,0)
+        speedLbl.Text = "Speed"; speedLbl.TextColor3 = THEME.text; speedLbl.TextSize = 11
+        speedLbl.Font = Enum.Font.GothamMedium; speedLbl.BackgroundTransparency = 1
+        speedLbl.TextXAlignment = Enum.TextXAlignment.Left; speedLbl.Parent = speedRow
+
+        -- Arrow indicator
+        local speedArrow = Instance.new("TextLabel")
+        speedArrow.Size = UDim2.fromOffset(20,46); speedArrow.AnchorPoint = Vector2.new(1,0)
+        speedArrow.Position = UDim2.new(1,-8,0,0)
+        speedArrow.Text = "▾"; speedArrow.TextSize = 14; speedArrow.Font = Enum.Font.GothamBold
+        speedArrow.BackgroundTransparency = 1; speedArrow.TextColor3 = THEME.primary
+        speedArrow.ZIndex = 2; speedArrow.Parent = speedRow
+
+        -- Expandable sub-panel (hidden by default, ClipsDescendants for smooth open)
+        local speedPanel = Instance.new("Frame")
+        speedPanel.Size             = UDim2.new(1, 0, 0, 0)  -- starts closed
+        speedPanel.BackgroundColor3 = Color3.new(0.95, 0.92, 1.00)
+        speedPanel.BorderSizePixel  = 0
+        speedPanel.ClipsDescendants = true
+        speedPanel.Parent           = leftSF
+        addCorner(speedPanel, BUBBLE)
+        addStroke(speedPanel, THEME.rowStroke, 1)
+
+        -- Normal speed input
+        local function makeSpeedInput(yOff, labelTxt, cfgKey, defaultVal)
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1,-68,0,22); lbl.Position = UDim2.fromOffset(12, yOff)
+            lbl.Text = labelTxt; lbl.TextColor3 = THEME.text; lbl.TextSize = 10
+            lbl.Font = Enum.Font.GothamMedium; lbl.BackgroundTransparency = 1
+            lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 3; lbl.Parent = speedPanel
+
+            local box = Instance.new("TextBox")
+            box.Size = UDim2.fromOffset(58, 24); box.AnchorPoint = Vector2.new(1,0)
+            box.Position = UDim2.new(1, -8, 0, yOff)
+            box.BackgroundColor3 = THEME.input; box.Text = tostring(cfg[cfgKey] or defaultVal)
+            box.TextColor3 = THEME.primary; box.PlaceholderText = tostring(defaultVal)
+            box.PlaceholderColor3 = Color3.new(0.313726,0.313726,0.352941)
+            box.TextSize = 11; box.Font = Enum.Font.GothamBold
+            box.TextXAlignment = Enum.TextXAlignment.Center
+            box.ClearTextOnFocus = false; box.BorderSizePixel = 0; box.ZIndex = 3
+            box.Parent = speedPanel
+            addCorner(box, 8); addStroke(box, THEME.inputStroke)
+
+            box.FocusLost:Connect(function()
+                local n = tonumber(box.Text)
+                if n then cfg[cfgKey] = n; saveConfig()
+                else box.Text = tostring(cfg[cfgKey] or defaultVal) end
+            end)
+        end
+
+        makeSpeedInput(8,  "Normal Speed",  "NormalSpeed", 60)
+        makeSpeedInput(38, "Carry Speed",   "CarrySpeed",  30)
+
+        -- Auto Play speed inputs (live-update FSPD / RSPD)
+        local function makeAutoPlayInput(yOff, labelTxt, getVal, setVal, defaultVal)
+            local lbl = Instance.new("TextLabel")
+            lbl.Size = UDim2.new(1,-68,0,22); lbl.Position = UDim2.fromOffset(12, yOff)
+            lbl.Text = labelTxt; lbl.TextColor3 = THEME.text; lbl.TextSize = 10
+            lbl.Font = Enum.Font.GothamMedium; lbl.BackgroundTransparency = 1
+            lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.ZIndex = 3; lbl.Parent = speedPanel
+
+            local box = Instance.new("TextBox")
+            box.Size = UDim2.fromOffset(58, 24); box.AnchorPoint = Vector2.new(1,0)
+            box.Position = UDim2.new(1, -8, 0, yOff)
+            box.BackgroundColor3 = THEME.input; box.Text = tostring(getVal())
+            box.TextColor3 = THEME.primary; box.PlaceholderText = tostring(defaultVal)
+            box.PlaceholderColor3 = Color3.new(0.313726,0.313726,0.352941)
+            box.TextSize = 11; box.Font = Enum.Font.GothamBold
+            box.TextXAlignment = Enum.TextXAlignment.Center
+            box.ClearTextOnFocus = false; box.BorderSizePixel = 0; box.ZIndex = 3
+            box.Parent = speedPanel
+            addCorner(box, 8); addStroke(box, THEME.inputStroke)
+
+            box.FocusLost:Connect(function()
+                local n = tonumber(box.Text)
+                if n and n > 0 then
+                    setVal(n); saveConfig()
+                else
+                    box.Text = tostring(getVal())
+                end
+            end)
+        end
+
+        makeAutoPlayInput(68, "Auto Play Speed",
+            function() return cfg.AutoPlayFSPD or 59 end,
+            function(v) FSPD = v; cfg.AutoPlayFSPD = v end, 59)
+
+        makeAutoPlayInput(98, "Auto Play Ret Spd",
+            function() return cfg.AutoPlayRSPD or 30 end,
+            function(v) RSPD = v; cfg.AutoPlayRSPD = v end, 30)
+
+        -- Carry Mode toggle button (press when holding a brainrot)
+        local carryToggleBtn = Instance.new("TextButton")
+        carryToggleBtn.Size = UDim2.new(1,-16,0,24)
+        carryToggleBtn.Position = UDim2.fromOffset(8, 130)
+        carryToggleBtn.BackgroundColor3 = Color3.new(0.88,0.82,1.00)
+        carryToggleBtn.Text = "🐾 Carry Mode: OFF"
+        carryToggleBtn.TextColor3 = THEME.text
+        carryToggleBtn.TextSize = 10
+        carryToggleBtn.Font = Enum.Font.GothamBold
+        carryToggleBtn.AutoButtonColor = false
+        carryToggleBtn.BorderSizePixel = 0
+        carryToggleBtn.ZIndex = 4
+        carryToggleBtn.Parent = speedPanel
+        addCorner(carryToggleBtn, 8)
+        addStroke(carryToggleBtn, THEME.rowStroke, 1)
+
+        local SI = TweenInfo.new(0.15, Enum.EasingStyle.Quad)
+        local function refreshCarryBtn()
+            if isCarrying then
+                TweenService:Create(carryToggleBtn, SI, {BackgroundColor3 = Color3.new(0.70,0.30,1.00)}):Play()
+                carryToggleBtn.Text = "🐾 Carry Mode: ON"
+                carryToggleBtn.TextColor3 = THEME.white
+            else
+                TweenService:Create(carryToggleBtn, SI, {BackgroundColor3 = Color3.new(0.88,0.82,1.00)}):Play()
+                carryToggleBtn.Text = "🐾 Carry Mode: OFF"
+                carryToggleBtn.TextColor3 = THEME.text
+            end
+        end
+
+        carryToggleBtn.MouseButton1Click:Connect(function()
+            isCarrying = not isCarrying
+            refreshCarryBtn()
+        end)
+
+        -- Store reference so keybind can refresh the button
+        _G.KTM_refreshCarryBtn = refreshCarryBtn
+
+        local PANEL_OPEN_H  = 164   -- Normal + Carry + APFwd + APRet + Carry button
+        local OPEN_TWEEN    = TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        local CLOSE_TWEEN   = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+
+        -- Click the arrow/label area (left side) to toggle sub-panel
+        -- Use a button covering only the left portion so it doesn't block anything
+        local speedHit = Instance.new("TextButton")
+        speedHit.Size = UDim2.new(1, -8, 1, 0)
+        speedHit.BackgroundTransparency = 1
+        speedHit.Text = ""; speedHit.ZIndex = 3; speedHit.Parent = speedRow
+
+        speedHit.MouseEnter:Connect(function()
+            TweenService:Create(speedRow, TweenInfo.new(0.12), {BackgroundColor3 = Color3.new(0.92,0.88,1.00)}):Play()
+            TweenService:Create(speedStroke, TweenInfo.new(0.12), {Color=THEME.primary, Thickness=1.5}):Play()
+        end)
+        speedHit.MouseLeave:Connect(function()
+            TweenService:Create(speedRow, TweenInfo.new(0.18), {BackgroundColor3 = THEME.row}):Play()
+            TweenService:Create(speedStroke, TweenInfo.new(0.18), {Color=THEME.rowStroke, Thickness=1}):Play()
+        end)
+
+        speedHit.MouseButton1Click:Connect(function()
+            speedOpen = not speedOpen
+            if speedOpen then
+                speedPanel.Visible = true
+                TweenService:Create(speedPanel, OPEN_TWEEN,  {Size = UDim2.new(1,0,0,PANEL_OPEN_H)}):Play()
+                TweenService:Create(speedArrow, OPEN_TWEEN,  {Rotation = 180}):Play()
+                TweenService:Create(speedStroke, OPEN_TWEEN, {Color = THEME.primary, Thickness = 1.5}):Play()
+            else
+                local t = TweenService:Create(speedPanel, CLOSE_TWEEN, {Size = UDim2.new(1,0,0,0)})
+                t:Play(); t.Completed:Connect(function() speedPanel.Visible = false end)
+                TweenService:Create(speedArrow, CLOSE_TWEEN,  {Rotation = 0}):Play()
+                TweenService:Create(speedStroke, CLOSE_TWEEN, {Color = THEME.rowStroke, Thickness = 1}):Play()
+            end
+        end)
+        speedPanel.Visible = false
+    end
+
+    createRow(leftSF, "🦇","Bat Aimbot",     cs("BatAimbot"),    false,nil, function(on)
+        cfg.BatAimbot=on; saveConfig()
+    end)
+    createRow(leftSF, "🛡️","Anti Ragdoll",   cs("AntiRagdoll"),  false,nil, function(on)
+        cfg.AntiRagdoll=on; saveConfig()
+        if on then EnableAntiRagdoll() else DisableAntiRagdoll() end
+    end)
+    createRow(leftSF, "⚡","Steal Speed",     cs("StealSpeed"),   false,nil, function(on)
+        cfg.StealSpeed=on; stealSpeedActive=on
+        STEAL_SPEED_VALUE=cfg.StealSpeedVal or 29; saveConfig()
+        if on then startStealSpeed() else stopStealSpeed() end
+    end)
+    createRow(leftSF, "⬅️","Auto Play L",     cs("AutoPlayLeft"), false,nil, function(on)
+        aplOn=on; cfg.AutoPlayLeft=on; saveConfig()
+        if on then aprOn=false; cfg.AutoPlayRight=false; stopAutoPlayRight(); startAutoPlayLeft()
+        else stopAutoPlayLeft() end
+    end)
+    createRow(leftSF, "➡️","Auto Play R",     cs("AutoPlayRight"),false,nil, function(on)
+        aprOn=on; cfg.AutoPlayRight=on; saveConfig()
+        if on then aplOn=false; cfg.AutoPlayLeft=false; stopAutoPlayLeft(); startAutoPlayRight()
+        else stopAutoPlayRight() end
+    end)
+    createRow(leftSF, "🪂","Float",           cs("Float"),        false,nil, function(on)
+        cfg.Float=on; saveConfig(); if on then startFloat() else stopFloat() end
+    end)
+
+    -- Spin Bot with expandable speed input
+    do
+        local spinOpen = false
+        local spinRow = Instance.new("Frame")
+        spinRow.Size = UDim2.new(1,0,0,46); spinRow.BackgroundColor3 = THEME.row
+        spinRow.BorderSizePixel = 0; spinRow.Parent = leftSF
+        addCorner(spinRow, BUBBLE)
+        local spinStroke = addStroke(spinRow, THEME.rowStroke, 1)
+
+        local spinIcon = Instance.new("TextLabel")
+        spinIcon.Size = UDim2.fromOffset(28,28); spinIcon.Position = UDim2.fromOffset(10,9)
+        spinIcon.Text = "🌀"; spinIcon.TextSize = 17; spinIcon.BackgroundTransparency = 1
+        spinIcon.Font = Enum.Font.GothamBold; spinIcon.TextColor3 = THEME.white; spinIcon.Parent = spinRow
+
+        local spinLbl = Instance.new("TextLabel")
+        spinLbl.Position = UDim2.fromOffset(42,0); spinLbl.Size = UDim2.new(1,-110,1,0)
+        spinLbl.Text = "Spin Bot"; spinLbl.TextColor3 = THEME.text; spinLbl.TextSize = 11
+        spinLbl.Font = Enum.Font.GothamMedium; spinLbl.BackgroundTransparency = 1
+        spinLbl.TextXAlignment = Enum.TextXAlignment.Left; spinLbl.Parent = spinRow
+
+        local spinArrow = Instance.new("TextLabel")
+        spinArrow.Size = UDim2.fromOffset(16,46); spinArrow.AnchorPoint = Vector2.new(1,0)
+        spinArrow.Position = UDim2.new(1,-58,0,0)
+        spinArrow.Text = "▾"; spinArrow.TextSize = 13; spinArrow.Font = Enum.Font.GothamBold
+        spinArrow.BackgroundTransparency = 1; spinArrow.TextColor3 = THEME.primary
+        spinArrow.ZIndex = 2; spinArrow.Parent = spinRow
+
+        -- Toggle for SpinBot
+        local spinState = cs("SpinBot", cfg.SpinSpeed or 20)
+        local spinToggle = createToggle(spinRow, spinState, function(on)
+            cfg.SpinBot=on; spinActive=on; spinSpeed=cfg.SpinSpeed or 20; saveConfig()
+            if on then startSpinBot() else stopSpinBot() end
+        end)
+
+        -- Expandable speed panel
+        local spinExpand = Instance.new("Frame")
+        spinExpand.Size = UDim2.new(1,0,0,0); spinExpand.BackgroundColor3 = Color3.new(0.95,0.92,1.00)
+        spinExpand.BorderSizePixel = 0; spinExpand.ClipsDescendants = true
+        spinExpand.Parent = leftSF; spinExpand.Visible = false
+        addCorner(spinExpand, BUBBLE); addStroke(spinExpand, THEME.rowStroke, 1)
+
+        local ssLbl = Instance.new("TextLabel")
+        ssLbl.Size = UDim2.new(1,-68,0,44); ssLbl.Position = UDim2.fromOffset(12,0)
+        ssLbl.Text = "Spin Speed"; ssLbl.TextColor3 = THEME.text; ssLbl.TextSize = 10
+        ssLbl.Font = Enum.Font.GothamMedium; ssLbl.BackgroundTransparency = 1
+        ssLbl.TextXAlignment = Enum.TextXAlignment.Left; ssLbl.ZIndex = 3; ssLbl.Parent = spinExpand
+
+        local ssBox = Instance.new("TextBox")
+        ssBox.Size = UDim2.fromOffset(58,24); ssBox.AnchorPoint = Vector2.new(1,0.5)
+        ssBox.Position = UDim2.new(1,-8,0.5,0)
+        ssBox.BackgroundColor3 = THEME.input; ssBox.Text = tostring(cfg.SpinSpeed or 20)
+        ssBox.TextColor3 = THEME.primary; ssBox.PlaceholderText = "20"
+        ssBox.PlaceholderColor3 = Color3.new(0.313726,0.313726,0.352941)
+        ssBox.TextSize = 11; ssBox.Font = Enum.Font.GothamBold
+        ssBox.TextXAlignment = Enum.TextXAlignment.Center
+        ssBox.ClearTextOnFocus = false; ssBox.BorderSizePixel = 0; ssBox.ZIndex = 3
+        ssBox.Parent = spinExpand
+        addCorner(ssBox, 8); addStroke(ssBox, THEME.inputStroke)
+        ssBox.FocusLost:Connect(function()
+            local n = tonumber(ssBox.Text)
+            if n then cfg.SpinSpeed = n; spinSpeed = n; saveConfig()
+            else ssBox.Text = tostring(cfg.SpinSpeed or 20) end
+        end)
+
+        local OT = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        local CT = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+
+        local spinHit = Instance.new("TextButton")
+        spinHit.Size = UDim2.new(1, -60, 1, 0)  -- stops before the toggle area
+        spinHit.BackgroundTransparency = 1
+        spinHit.Text = ""; spinHit.ZIndex = 3; spinHit.Parent = spinRow
+
+        spinHit.MouseEnter:Connect(function()
+            TweenService:Create(spinRow, TweenInfo.new(0.12), {BackgroundColor3 = Color3.new(0.92,0.88,1.00)}):Play()
+            TweenService:Create(spinStroke, TweenInfo.new(0.12), {Color=THEME.primary, Thickness=1.5}):Play()
+        end)
+        spinHit.MouseLeave:Connect(function()
+            TweenService:Create(spinRow, TweenInfo.new(0.18), {BackgroundColor3 = THEME.row}):Play()
+            TweenService:Create(spinStroke, TweenInfo.new(0.18), {Color=THEME.rowStroke, Thickness=1}):Play()
+        end)
+        spinHit.MouseButton1Click:Connect(function()
+            spinOpen = not spinOpen
+            if spinOpen then
+                spinExpand.Visible = true
+                TweenService:Create(spinExpand, OT, {Size=UDim2.new(1,0,0,44)}):Play()
+                TweenService:Create(spinArrow,  OT, {Rotation=180}):Play()
+            else
+                local t = TweenService:Create(spinExpand, CT, {Size=UDim2.new(1,0,0,0)})
+                t:Play(); t.Completed:Connect(function() spinExpand.Visible=false end)
+                TweenService:Create(spinArrow, CT, {Rotation=0}):Play()
+            end
+        end)
+    end
+
+    -- ════════ RIGHT COLUMN ════════
+
+    -- Taunt Spam (special button row)
+    local tauntRow = Instance.new("Frame")
+    tauntRow.Size = UDim2.new(1,0,0,46); tauntRow.BackgroundColor3 = THEME.row
+    tauntRow.BorderSizePixel = 0; tauntRow.Parent = rightSF
+    addCorner(tauntRow, BUBBLE); addStroke(tauntRow, THEME.primary, 1.2)
+
+    local tcb = Instance.new("TextButton")
+    tcb.Size = UDim2.new(1,0,1,0); tcb.BackgroundTransparency = 1; tcb.Text = ""; tcb.Parent = tauntRow
+
+    local tci = Instance.new("TextLabel")
+    tci.Size = UDim2.fromOffset(28,28); tci.Position = UDim2.fromOffset(10,9)
+    tci.Text = "📢"; tci.TextSize = 17; tci.BackgroundTransparency = 1; tci.Parent = tauntRow
+
+    local tcl = Instance.new("TextLabel")
+    tcl.Position = UDim2.fromOffset(42,0); tcl.Size = UDim2.new(1,-60,1,0)
+    tcl.Text = "Taunt Spam"; tcl.TextColor3 = THEME.text; tcl.TextSize = 11
+    tcl.Font = Enum.Font.GothamMedium; tcl.BackgroundTransparency = 1
+    tcl.TextXAlignment = Enum.TextXAlignment.Left; tcl.Parent = tauntRow
+
+    local tcd = Instance.new("Frame")
+    tcd.Size = UDim2.fromOffset(10,10); tcd.AnchorPoint = Vector2.new(1,0.5)
+    tcd.Position = UDim2.new(1,-10,0.5,0)
+    tcd.BackgroundColor3 = Color3.new(0.82,0.78,0.92)
+    tcd.BorderSizePixel = 0; tcd.Parent = tauntRow; addCorner(tcd, 99)
+
+    tcb.MouseButton1Click:Connect(function()
+        tauntActive = not tauntActive
+        TweenService:Create(tcd, TweenInfo.new(0.15, Enum.EasingStyle.Quad), {
+            BackgroundColor3 = tauntActive and THEME.primary or Color3.new(0.82,0.78,0.92)
+        }):Play()
+        TweenService:Create(tauntRow, TweenInfo.new(0.15), {
+            BackgroundColor3 = tauntActive and Color3.new(0.92,0.88,1.00) or THEME.row
+        }):Play()
+        if tauntActive then startTaunt() else stopTaunt() end
+    end)
+
+    createRow(rightSF,"👁️","ESP Players",    cs("ESP"),          false,nil, function(on)
+        cfg.ESP=on; saveConfig(); if on then enableESP() else disableESP() end
+    end)
+    createRow(rightSF,"✋","Auto Grab",       cs("AutoGrab"),     false,nil, function(on)
+        cfg.AutoGrab=on; grabActive=on; saveConfig(); if on then startGrabLoop() end
+    end)
+    createRow(rightSF,"🚫","Unwalk",          cs("Unwalk"),       false,nil, function(on)
+        cfg.Unwalk=on; saveConfig(); if on then startUnwalk() else stopUnwalk() end
+    end)
+    createRow(rightSF,"⚙️","Optimizer",      cs("OptimizerXRay"),false,nil, function(on)
+        cfg.OptimizerXRay=on; saveConfig()
+        if on then enableOptimizer() else disableOptimizer() end
+    end)
+    createRow(rightSF,"⬆️","Inf Jump",        cs("InfiniteJump"), false,nil, function(on)
+        cfg.InfiniteJump=on; saveConfig()
+    end)
+    -- Bat Aimbot radius expandable
+    do
+        local batRadOpen = false
+        local batRadRow = Instance.new("Frame")
+        batRadRow.Size = UDim2.new(1,0,0,46); batRadRow.BackgroundColor3 = THEME.row
+        batRadRow.BorderSizePixel = 0; batRadRow.Parent = rightSF
+        addCorner(batRadRow, BUBBLE)
+        local batRadStroke = addStroke(batRadRow, THEME.rowStroke, 1)
+
+        local brIcon = Instance.new("TextLabel")
+        brIcon.Size = UDim2.fromOffset(28,28); brIcon.Position = UDim2.fromOffset(10,9)
+        brIcon.Text = "🎯"; brIcon.TextSize = 17; brIcon.BackgroundTransparency = 1
+        brIcon.Font = Enum.Font.GothamBold; brIcon.TextColor3 = THEME.white; brIcon.Parent = batRadRow
+
+        local brLbl = Instance.new("TextLabel")
+        brLbl.Position = UDim2.fromOffset(42,0); brLbl.Size = UDim2.new(1,-70,1,0)
+        brLbl.Text = "Bat Radius"; brLbl.TextColor3 = THEME.text; brLbl.TextSize = 11
+        brLbl.Font = Enum.Font.GothamMedium; brLbl.BackgroundTransparency = 1
+        brLbl.TextXAlignment = Enum.TextXAlignment.Left; brLbl.Parent = batRadRow
+
+        local brArrow = Instance.new("TextLabel")
+        brArrow.Size = UDim2.fromOffset(20,46); brArrow.AnchorPoint = Vector2.new(1,0)
+        brArrow.Position = UDim2.new(1,-8,0,0)
+        brArrow.Text = "▾"; brArrow.TextSize = 13; brArrow.Font = Enum.Font.GothamBold
+        brArrow.BackgroundTransparency = 1; brArrow.TextColor3 = THEME.primary
+        brArrow.ZIndex = 2; brArrow.Parent = batRadRow
+
+        local brExpand = Instance.new("Frame")
+        brExpand.Size = UDim2.new(1,0,0,0); brExpand.BackgroundColor3 = Color3.new(0.95,0.92,1.00)
+        brExpand.BorderSizePixel = 0; brExpand.ClipsDescendants = true
+        brExpand.Parent = rightSF; brExpand.Visible = false
+        addCorner(brExpand, BUBBLE); addStroke(brExpand, THEME.rowStroke, 1)
+
+        local brValLbl = Instance.new("TextLabel")
+        brValLbl.Size = UDim2.new(1,-68,0,44); brValLbl.Position = UDim2.fromOffset(12,0)
+        brValLbl.Text = "Bat Radius"; brValLbl.TextColor3 = THEME.text; brValLbl.TextSize = 10
+        brValLbl.Font = Enum.Font.GothamMedium; brValLbl.BackgroundTransparency = 1
+        brValLbl.TextXAlignment = Enum.TextXAlignment.Left; brValLbl.ZIndex = 3; brValLbl.Parent = brExpand
+
+        local brBox = Instance.new("TextBox")
+        brBox.Size = UDim2.fromOffset(58,24); brBox.AnchorPoint = Vector2.new(1,0.5)
+        brBox.Position = UDim2.new(1,-8,0.5,0)
+        brBox.BackgroundColor3 = THEME.input; brBox.Text = tostring(cfg.BatRadius or 20)
+        brBox.TextColor3 = THEME.primary; brBox.PlaceholderText = "20"
+        brBox.PlaceholderColor3 = Color3.new(0.313726,0.313726,0.352941)
+        brBox.TextSize = 11; brBox.Font = Enum.Font.GothamBold
+        brBox.TextXAlignment = Enum.TextXAlignment.Center
+        brBox.ClearTextOnFocus = false; brBox.BorderSizePixel = 0; brBox.ZIndex = 3
+        brBox.Parent = brExpand
+        addCorner(brBox, 8); addStroke(brBox, THEME.inputStroke)
+        brBox.FocusLost:Connect(function()
+            local n = tonumber(brBox.Text)
+            if n then cfg.BatRadius = n; saveConfig()
+            else brBox.Text = tostring(cfg.BatRadius or 20) end
+        end)
+
+        local OT2 = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        local CT2 = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+
+        local brHit = Instance.new("TextButton")
+        brHit.Size = UDim2.new(1, 0, 1, 0); brHit.BackgroundTransparency = 1
+        brHit.Text = ""; brHit.ZIndex = 3; brHit.Parent = batRadRow
+
+        brHit.MouseEnter:Connect(function()
+            TweenService:Create(batRadRow, TweenInfo.new(0.12), {BackgroundColor3=Color3.new(0.92,0.88,1.00)}):Play()
+            TweenService:Create(batRadStroke, TweenInfo.new(0.12), {Color=THEME.primary, Thickness=1.5}):Play()
+        end)
+        brHit.MouseLeave:Connect(function()
+            TweenService:Create(batRadRow, TweenInfo.new(0.18), {BackgroundColor3=THEME.row}):Play()
+            TweenService:Create(batRadStroke, TweenInfo.new(0.18), {Color=THEME.rowStroke, Thickness=1}):Play()
+        end)
+        brHit.MouseButton1Click:Connect(function()
+            batRadOpen = not batRadOpen
+            if batRadOpen then
+                brExpand.Visible = true
+                TweenService:Create(brExpand, OT2, {Size=UDim2.new(1,0,0,44)}):Play()
+                TweenService:Create(brArrow,  OT2, {Rotation=180}):Play()
+            else
+                local t = TweenService:Create(brExpand, CT2, {Size=UDim2.new(1,0,0,0)})
+                t:Play(); t.Completed:Connect(function() brExpand.Visible=false end)
+                TweenService:Create(brArrow, CT2, {Rotation=0}):Play()
+            end
+        end)
+    end
+
+    -- Hard Hit radius expandable
+    do
+        local hitRadOpen = false
+        local hitRadRow = Instance.new("Frame")
+        hitRadRow.Size = UDim2.new(1,0,0,46); hitRadRow.BackgroundColor3 = THEME.row
+        hitRadRow.BorderSizePixel = 0; hitRadRow.Parent = rightSF
+        addCorner(hitRadRow, BUBBLE)
+        local hitRadStroke = addStroke(hitRadRow, THEME.rowStroke, 1)
+
+        local hrIcon = Instance.new("TextLabel")
+        hrIcon.Size = UDim2.fromOffset(28,28); hrIcon.Position = UDim2.fromOffset(10,9)
+        hrIcon.Text = "📏"; hrIcon.TextSize = 17; hrIcon.BackgroundTransparency = 1
+        hrIcon.Font = Enum.Font.GothamBold; hrIcon.TextColor3 = THEME.white; hrIcon.Parent = hitRadRow
+
+        local hrLbl = Instance.new("TextLabel")
+        hrLbl.Position = UDim2.fromOffset(42,0); hrLbl.Size = UDim2.new(1,-70,1,0)
+        hrLbl.Text = "Hit Radius"; hrLbl.TextColor3 = THEME.text; hrLbl.TextSize = 11
+        hrLbl.Font = Enum.Font.GothamMedium; hrLbl.BackgroundTransparency = 1
+        hrLbl.TextXAlignment = Enum.TextXAlignment.Left; hrLbl.Parent = hitRadRow
+
+        local hrArrow = Instance.new("TextLabel")
+        hrArrow.Size = UDim2.fromOffset(20,46); hrArrow.AnchorPoint = Vector2.new(1,0)
+        hrArrow.Position = UDim2.new(1,-8,0,0)
+        hrArrow.Text = "▾"; hrArrow.TextSize = 13; hrArrow.Font = Enum.Font.GothamBold
+        hrArrow.BackgroundTransparency = 1; hrArrow.TextColor3 = THEME.primary
+        hrArrow.ZIndex = 2; hrArrow.Parent = hitRadRow
+
+        local hrExpand = Instance.new("Frame")
+        hrExpand.Size = UDim2.new(1,0,0,0); hrExpand.BackgroundColor3 = Color3.new(0.95,0.92,1.00)
+        hrExpand.BorderSizePixel = 0; hrExpand.ClipsDescendants = true
+        hrExpand.Parent = rightSF; hrExpand.Visible = false
+        addCorner(hrExpand, BUBBLE); addStroke(hrExpand, THEME.rowStroke, 1)
+
+        local hrValLbl = Instance.new("TextLabel")
+        hrValLbl.Size = UDim2.new(1,-68,0,44); hrValLbl.Position = UDim2.fromOffset(12,0)
+        hrValLbl.Text = "Hit Radius"; hrValLbl.TextColor3 = THEME.text; hrValLbl.TextSize = 10
+        hrValLbl.Font = Enum.Font.GothamMedium; hrValLbl.BackgroundTransparency = 1
+        hrValLbl.TextXAlignment = Enum.TextXAlignment.Left; hrValLbl.ZIndex = 3; hrValLbl.Parent = hrExpand
+
+        local hrBox = Instance.new("TextBox")
+        hrBox.Size = UDim2.fromOffset(58,24); hrBox.AnchorPoint = Vector2.new(1,0.5)
+        hrBox.Position = UDim2.new(1,-8,0.5,0)
+        hrBox.BackgroundColor3 = THEME.input; hrBox.Text = tostring(cfg.HardHitRadius or 10)
+        hrBox.TextColor3 = THEME.primary; hrBox.PlaceholderText = "10"
+        hrBox.PlaceholderColor3 = Color3.new(0.313726,0.313726,0.352941)
+        hrBox.TextSize = 11; hrBox.Font = Enum.Font.GothamBold
+        hrBox.TextXAlignment = Enum.TextXAlignment.Center
+        hrBox.ClearTextOnFocus = false; hrBox.BorderSizePixel = 0; hrBox.ZIndex = 3
+        hrBox.Parent = hrExpand
+        addCorner(hrBox, 8); addStroke(hrBox, THEME.inputStroke)
+        hrBox.FocusLost:Connect(function()
+            local n = tonumber(hrBox.Text)
+            if n then cfg.HardHitRadius = n; saveConfig()
+            else hrBox.Text = tostring(cfg.HardHitRadius or 10) end
+        end)
+
+        local OT3 = TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+        local CT3 = TweenInfo.new(0.16, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+
+        local hrHit = Instance.new("TextButton")
+        hrHit.Size = UDim2.new(1, 0, 1, 0); hrHit.BackgroundTransparency = 1
+        hrHit.Text = ""; hrHit.ZIndex = 3; hrHit.Parent = hitRadRow
+
+        hrHit.MouseEnter:Connect(function()
+            TweenService:Create(hitRadRow, TweenInfo.new(0.12), {BackgroundColor3=Color3.new(0.92,0.88,1.00)}):Play()
+            TweenService:Create(hitRadStroke, TweenInfo.new(0.12), {Color=THEME.primary, Thickness=1.5}):Play()
+        end)
+        hrHit.MouseLeave:Connect(function()
+            TweenService:Create(hitRadRow, TweenInfo.new(0.18), {BackgroundColor3=THEME.row}):Play()
+            TweenService:Create(hitRadStroke, TweenInfo.new(0.18), {Color=THEME.rowStroke, Thickness=1}):Play()
+        end)
+        hrHit.MouseButton1Click:Connect(function()
+            hitRadOpen = not hitRadOpen
+            if hitRadOpen then
+                hrExpand.Visible = true
+                TweenService:Create(hrExpand, OT3, {Size=UDim2.new(1,0,0,44)}):Play()
+                TweenService:Create(hrArrow,  OT3, {Rotation=180}):Play()
+            else
+                local t = TweenService:Create(hrExpand, CT3, {Size=UDim2.new(1,0,0,0)})
+                t:Play(); t.Completed:Connect(function() hrExpand.Visible=false end)
+                TweenService:Create(hrArrow, CT3, {Rotation=0}):Play()
+            end
+        end)
+    end
+
+    -- Footer
+    local footer = Instance.new("Frame")
+    footer.Name = "Footer"; footer.Size = UDim2.new(1,-16,0,28)
+    footer.Position = UDim2.new(0,8,1,-36)
+    footer.BackgroundColor3 = THEME.footer; footer.ZIndex = 50
+    footer.BorderSizePixel = 0; footer.Parent = panel
+    addCorner(footer, BUBBLE); addStroke(footer, THEME.primary, 1)
+
+    local footerLabel = Instance.new("TextLabel")
+    footerLabel.Size = UDim2.new(1,0,1,0); footerLabel.Text = "⚔️  KTM Duels  •  by KTM crew"
+    footerLabel.TextXAlignment = Enum.TextXAlignment.Center; footerLabel.TextColor3 = THEME.text
+    footerLabel.TextSize = 8; footerLabel.Font = Enum.Font.Gotham
+    footerLabel.BackgroundTransparency = 1; footerLabel.ZIndex = 51; footerLabel.Parent = footer
+
+    buildSideStrip(screenGui)
+
+    local panelOpen = true
+    toggleBtn.MouseButton1Click:Connect(function()
+        panelOpen = not panelOpen
+        if panelOpen then
+            panel.Visible = true
+            TweenService:Create(panel, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+                {Size=UDim2.fromOffset(PANEL_W,PANEL_H)}):Play()
+        else
+            local t = TweenService:Create(panel, TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.In),
+                {Size=UDim2.fromOffset(PANEL_W,0)})
+            t:Play(); t.Completed:Connect(function() panel.Visible = false end)
+        end
+    end)
+
+    UserInputService.JumpRequest:Connect(function() end)
+
+    return panel, borderGradient, particleDots, titleGrad, headerStars, discordStrokeGrad, toggleStrokeGrad, toggleBgGrad
+end
+
+-- ─────────────────────────────────────────────
+--  FPS / PING HUD
+-- ─────────────────────────────────────────────
+
+local function buildFpsGui()
+    local hudGui = Instance.new("ScreenGui")
+    hudGui.Name = "KTM_FpsPing"; hudGui.ResetOnSpawn = false; hudGui.Parent = CoreGui
+    local hudFrame, fpsValue, pingValue, outerGrad = buildFpsPingHUD(hudGui)
+    return hudGui, hudFrame, fpsValue, pingValue, outerGrad
+end
+
+-- ─────────────────────────────────────────────
+--  FLOATING DISCORD TEXT  (centred on screen)
+-- ─────────────────────────────────────────────
+
+local function buildDiscordText()
+    local sg = Instance.new("ScreenGui")
+    sg.Name = "KTM_DiscordText"; sg.ResetOnSpawn = false; sg.Parent = CoreGui
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size               = UDim2.fromOffset(320, 26)
+    lbl.AnchorPoint        = Vector2.new(0.5, 1)          -- anchor bottom-centre
+    lbl.Position           = UDim2.new(0.5, 0, 1, -10)   -- bottom of screen
+    lbl.BackgroundTransparency = 1
+    lbl.Text               = "discord.gg/4yM8XuFzvS"
+    lbl.TextColor3         = Color3.new(0.75, 0.30, 1.00)
+    lbl.TextSize           = 14
+    lbl.Font               = Enum.Font.GothamBold
+    lbl.TextXAlignment     = Enum.TextXAlignment.Center
+    lbl.TextStrokeColor3   = Color3.new(0.40, 0.10, 0.80)
+    lbl.TextStrokeTransparency = 0.4
+    lbl.ZIndex             = 900
+    lbl.Parent             = sg
+
+    -- Animated purple ↔ white gradient sweeping across the text
+    local grad = Instance.new("UIGradient", lbl)
+    grad.Color = ColorSequence.new({
+        ColorSequenceKeypoint.new(0.00, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.20, Color3.new(0.70, 0.25, 1.00)),
+        ColorSequenceKeypoint.new(0.45, Color3.new(1.00, 1.00, 1.00)),
+        ColorSequenceKeypoint.new(0.70, Color3.new(0.55, 0.10, 1.00)),
+        ColorSequenceKeypoint.new(0.85, Color3.new(0.90, 0.80, 1.00)),
+        ColorSequenceKeypoint.new(1.00, Color3.new(1.00, 1.00, 1.00)),
+    })
+    grad.Rotation = 0
+
+    return grad
+end
+
+-- ─────────────────────────────────────────────
+--  ANIMATIONS
+-- ─────────────────────────────────────────────
+
+local function startAnimations(borderGrad, particleDots, fpsHudGrad, fpsValue, pingValue, speedLabel, titleGrad, headerStars, discordStrokeGrad, discordTextGrad, toggleBgGrad, toggleStrokeGrad)
+    local Stats = game:GetService("Stats")
+
+    RunService.Heartbeat:Connect(function(dt)
+        -- Rotate galaxy border gradient (comet sweep)
+        borderGrad.Rotation = (borderGrad.Rotation + dt * 12) % 360
+        -- Rotate FPS HUD gradient
+        fpsHudGrad.Rotation = (fpsHudGrad.Rotation + dt * 10) % 360
+        -- Shimmer title gradient — fast purple/white sweep
+        if titleGrad then
+            titleGrad.Rotation = (titleGrad.Rotation + dt * 90) % 360
+        end
+        -- Animate discord frame galaxy outline fast
+        if discordStrokeGrad then
+            discordStrokeGrad.Rotation = (discordStrokeGrad.Rotation + dt * 120) % 360
+        end
+        -- Animate floating discord text gradient sweep
+        if discordTextGrad then
+            discordTextGrad.Rotation = (discordTextGrad.Rotation + dt * 80) % 360
+        end
+        -- Animate toggle button purple/white sweep fast
+        if toggleBgGrad then
+            toggleBgGrad.Rotation = (toggleBgGrad.Rotation + dt * 110) % 360
+        end
+        if toggleStrokeGrad then
+            toggleStrokeGrad.Rotation = (toggleStrokeGrad.Rotation + dt * 110) % 360
+        end
+
+        local t = tick()
+
+        -- Panel background stars: fast drift, bright twinkle
+        for _, s in ipairs(particleDots) do
+            s.y = s.y + s.speedY * dt
+            s.x = s.x + s.speedX * dt
+            if s.y > 1.05 then s.y = -0.05; s.x = math.random() end
+            if s.x < -0.02 then s.x = 1.02 elseif s.x > 1.02 then s.x = -0.02 end
+            local twinkle = math.sin(t * 3.5 + s.phase) * 0.22
+            s.frame.BackgroundTransparency = math.clamp(s.baseT + twinkle, 0, 0.88)
+            s.frame.Position = UDim2.new(s.x, 0, s.y, 0)
+        end
+
+        -- Header stars: fall very fast
+        if headerStars then
+            for _, s in ipairs(headerStars) do
+                s.y = s.y + s.speedY * dt
+                s.x = s.x + s.speedX * dt
+                if s.y > 1.10 then s.y = -0.10; s.x = math.random() end
+                if s.x < -0.02 then s.x = 1.02 elseif s.x > 1.02 then s.x = -0.02 end
+                local tw = math.sin(t * 4.5 + s.phase) * 0.18
+                s.frame.BackgroundTransparency = math.clamp(s.baseT + tw, 0, 0.85)
+                s.frame.Position = UDim2.new(s.x, 0, s.y, 0)
+            end
+        end
+    end)
+
+    RunService.RenderStepped:Connect(function(dt)
+        local fps = math.floor(1/dt); fpsValue.Text = tostring(fps)
+        fpsValue.TextColor3 = fps>=55 and Color3.new(0.392157,1,0.509804)
+                           or fps>=30 and Color3.new(1,0.8,0.2)
+                           or Color3.new(1,0.27451,0.27451)
+    end)
+
+    local function attachToCharacter(character)
+        local hrp = character:WaitForChild("HumanoidRootPart")
+        local hum = character:WaitForChild("Humanoid")
+        if speedLabel then
+            RunService.Heartbeat:Connect(function()
+                -- AssemblyLinearVelocity is overwritten each frame by the speed system,
+                -- so read the display speed from cfg + movement state directly.
+                local moving = hum.MoveDirection.Magnitude > 0.1
+                if moving then
+                    local spd = isCarrying
+                        and (tonumber(cfg.CarrySpeed) or 30)
+                        or  (tonumber(cfg.NormalSpeed) or 60)
+                    speedLabel.Text = "⚡ speed: " .. spd
+                else
+                    speedLabel.Text = "⚡ speed: 0"
+                end
+            end)
+        end
+    end
+    player.CharacterAdded:Connect(attachToCharacter)
+    if player.Character then attachToCharacter(player.Character) end
+
+    pcall(function()
+        local dp = Stats:WaitForChild("Network"):WaitForChild("ServerStatsItem"):WaitForChild("DataPing")
+        RunService.Heartbeat:Connect(function() pingValue.Text = tostring(math.floor(dp:GetValue())) end)
+    end)
+end
+
+-- ─────────────────────────────────────────────
+--  RESPAWN RE-INIT
+-- ─────────────────────────────────────────────
+
+player.CharacterAdded:Connect(function(char)
+    task.wait(0.5)
+    isCarrying = false
+    -- setupRagdollDetection already called by the handler at the top
+    if cfg.AntiRagdoll  then DisableAntiRagdoll(); EnableAntiRagdoll() end
+    if cfg.SpinBot      then spinActive=true; spinSpeed=cfg.SpinSpeed or 20; startSpinBot() end
+    if cfg.Unwalk       then startUnwalk() end
+    if cfg.AutoSteal    then stealActive=true end
+    if cfg.StealSpeed   then stealSpeedActive=true; STEAL_SPEED_VALUE=cfg.StealSpeedVal or 29; startStealSpeed() end
+    if cfg.AutoPlayLeft  then aplOn=true;  startAutoPlayLeft()  end
+    if cfg.AutoPlayRight then aprOn=true;  startAutoPlayRight() end
+end)
+
+-- ─────────────────────────────────────────────
+--  KEYBINDS
+-- ─────────────────────────────────────────────
+
+UserInputService.InputBegan:Connect(function(inp, gp)
+    if gp then return end
+    if inp.KeyCode==Enum.KeyCode.N then
+        cfg.SpinBot=not cfg.SpinBot; spinActive=cfg.SpinBot; spinSpeed=cfg.SpinSpeed or 20; saveConfig()
+        if cfg.SpinBot then startSpinBot() else stopSpinBot() end
+    elseif inp.KeyCode==Enum.KeyCode.X then cfg.BatAimbot=not cfg.BatAimbot; saveConfig()
+    elseif inp.KeyCode==Enum.KeyCode.G then
+        cfg.AutoPlayLeft=not cfg.AutoPlayLeft; cfg.AutoPlayRight=false
+        aplOn=cfg.AutoPlayLeft; aprOn=false; saveConfig()
+        if aplOn then stopAutoPlayRight(); startAutoPlayLeft() else stopAutoPlayLeft() end
+    elseif inp.KeyCode==Enum.KeyCode.J then
+        cfg.AutoPlayRight=not cfg.AutoPlayRight; cfg.AutoPlayLeft=false
+        aprOn=cfg.AutoPlayRight; aplOn=false; saveConfig()
+        if aprOn then stopAutoPlayLeft(); startAutoPlayRight() else stopAutoPlayRight() end
+    elseif inp.KeyCode==Enum.KeyCode.B then cfg.JumpBoost=not cfg.JumpBoost; saveConfig()
+    elseif inp.KeyCode==Enum.KeyCode.C then
+        isCarrying = not isCarrying
+        if _G.KTM_refreshCarryBtn then _G.KTM_refreshCarryBtn() end
+        if _G.KTM_syncCarryQuick  then _G.KTM_syncCarryQuick()  end
+    elseif inp.KeyCode==Enum.KeyCode.I then cfg.InfiniteJump=not cfg.InfiniteJump; saveConfig()
+    elseif inp.KeyCode==Enum.KeyCode.M then cfg.LowGravity=not cfg.LowGravity; saveConfig(); applyLowGrav()
+    end
+end)
+
+-- ─────────────────────────────────────────────
+--  BOOT
+-- ─────────────────────────────────────────────
+
+local function boot()
+    local panel, borderGrad, particleDots, titleGrad, headerStars, discordStrokeGrad, toggleStrokeGrad, toggleBgGrad = buildMainGui()
+    local _, _, fpsValue, pingValue, fpsHudGrad = buildFpsGui()
+    local discordTextGrad = buildDiscordText()
+
+    local speedLabel
+    local function onChar(char) speedLabel = buildOverheadSpeed(char) end
+    player.CharacterAdded:Connect(onChar)
+    if player.Character then onChar(player.Character) end
+
+    startAnimations(borderGrad, particleDots, fpsHudGrad, fpsValue, pingValue, speedLabel, titleGrad, headerStars, discordStrokeGrad, discordTextGrad, toggleBgGrad, toggleStrokeGrad)
+
+    task.spawn(function()
+        task.wait(1.5)
+
+        -- ── Single unified restore pass ──
+        -- 1) Sync every toggle UI pill visually AND fire its onChange to activate the feature.
+        --    This covers all rows created with createRow().
+        for state, ref in pairs(toggleRefs) do
+            if ref and ref.btn and ref.ball then
+                local on = (state.cfgKey ~= nil) and (cfg[state.cfgKey] == true) or state.enabled
+                state.enabled = on
+                ref.btn.BackgroundColor3  = on and THEME.primary  or THEME.toggleOff
+                ref.ball.BackgroundColor3 = on and THEME.white    or THEME.toggleBall
+                ref.ball.Position         = on and UDim2.new(1,-21,0.5,-9) or UDim2.new(0,3,0.5,-9)
+                if on and ref.onChange then
+                    pcall(ref.onChange, true)
+                end
+            end
+        end
+
+        -- 2) Features that live outside toggleRefs (runtime flags / non-row systems)
+        if cfg.SpinBot then
+            spinActive = true; spinSpeed = cfg.SpinSpeed or 20; startSpinBot()
+        end
+        if cfg.Unwalk        then startUnwalk()      end
+        if cfg.OptimizerXRay then enableOptimizer()  end
+        if cfg.ESP           then enableESP()         end
+        if cfg.AntiRagdoll   then EnableAntiRagdoll() end
+        if cfg.AutoSteal     then stealActive = true  end
+        if cfg.AutoGrab      then grabActive  = true  end
+        if cfg.AutoPlayLeft  then
+            aplOn = true; cfg.AutoPlayRight = false; aprOn = false
+            stopAutoPlayRight(); startAutoPlayLeft()
+        elseif cfg.AutoPlayRight then
+            aprOn = true; cfg.AutoPlayLeft = false; aplOn = false
+            stopAutoPlayLeft(); startAutoPlayRight()
+        end
+        if cfg.StealSpeed then
+            stealSpeedActive = true
+            STEAL_SPEED_VALUE = cfg.StealSpeedVal or 29
+            startStealSpeed()
+        end
+        -- InfiniteJump, JumpBoost, BatAimbot, HardHit, LowGravity are
+        -- all purely cfg-flag driven (their Heartbeat/JumpRequest hooks
+        -- read cfg each frame), so just ensuring cfg is loaded is enough.
+        if cfg.LowGravity then applyLowGrav() end
+    end)
+
+    print("╔══════════════════════════════╗")
+    print("║  ⚔️  KTM Duels               ║")
+    print("╚══════════════════════════════╝")
+end
+
+boot()
